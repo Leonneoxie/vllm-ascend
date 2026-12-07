@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-ascend-fq"
+version = "0.1.0"
+description = "Fake-quant error-injection overlay for vllm-ascend (delegating quant config)"
+requires-python = ">=3.10"
+
+[project.entry-points."vllm.general_plugins"]
+fq_overlay = "vllm_ascend_fq.plugin:register_plugin"
+
+[tool.setuptools]
+packages = ["vllm_ascend_fq"]

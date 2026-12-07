@@ -1,0 +1,535 @@
+"""Generic injection proxy: wrap *any* native quant method, inject exactly once.
+
+The proxy is the heart of the framework's generality:
+
+* ``create_weights`` / ``apply`` / every future hook -> delegated to the native
+  method untouched (kernels, layouts and fast paths stay exactly as shipped);
+* ``process_weights_after_loading`` -> native first, then
+  ``decode -> target QDQ -> encode`` in place, using the checkpoint *layout*
+  declared by the model adapter.
+
+Adding a format means adding an entry to :mod:`vllm_ascend.fq.codecs` — not
+another proxy and not another injection convention.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from dataclasses import dataclass
+from typing import Any, Callable
+
+import torch
+
+from . import segments
+
+try:  # vllm wires its own handlers; a bare getLogger() swallows INFO in workers
+    from vllm.logger import init_logger as _init_logger
+
+    logger = _init_logger(__name__)
+except Exception:  # noqa: BLE001 - standalone use (tests, tooling)
+    logger = logging.getLogger(__name__)
+
+
+def _mark(event: str) -> None:
+    path = os.environ.get("FQ_MARK")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as stream:
+            stream.write(f"{os.getpid()} {event}\n")
+    except OSError:
+        pass
+
+
+@dataclass(frozen=True)
+class Layout:
+    """Decode/encode pair plus the parameter names that hold weight and scale."""
+
+    name: str
+    weight_params: tuple[str, ...]
+    scale_params: tuple[str, ...]
+    decode: Callable[..., torch.Tensor]
+    encode: Callable[..., tuple[torch.Tensor, torch.Tensor]]
+    block_size: int = 32
+    offset_params: tuple[str, ...] = ()
+
+
+def build_layout(name: str) -> Layout:
+    """Map a declared layout id to its (self-contained) codec pair."""
+    from .codecs import LAYOUTS
+
+    if name not in LAYOUTS:
+        raise NotImplementedError(
+            f"layout {name!r} has no codec; known layouts: {sorted(LAYOUTS)}. "
+            "Add a decode/encode pair in fq/codecs.py plus a round-trip test."
+        )
+    decode, encode, weight_params, scale_params, block_size = LAYOUTS[name]
+    offset_params = () if name != "int8_per_channel_asym" else (
+        "weight_offset",
+        "w13_weight_offset",
+        "w2_weight_offset",
+    )
+    return Layout(
+        name=name,
+        weight_params=tuple(weight_params),
+        scale_params=tuple(scale_params),
+        decode=decode,
+        encode=encode,
+        block_size=block_size,
+        offset_params=offset_params,
+    )
+
+
+def _check_offset(module: torch.nn.Module, prefix: str) -> None:
+    """Asymmetric int8 (modelslim ``weight_offset``) is not modelled yet: fail loudly.
+
+    This guard is what makes ``codecs.encode_int8_fresh`` legitimate: that re-encoder is
+    symmetric and has no zero-point term, so a layer whose stored offset is non-zero would be
+    re-encoded into codes the kernel then dequantises without the offset - a systematic shift
+    on every weight, invisible except as a collapsed model. Either extend the layouts with an
+    offset-aware variant, or keep refusing here. Do not simply delete this check.
+    """
+    offset = getattr(module, "weight_offset", None)
+    if isinstance(offset, torch.Tensor) and offset.numel() and bool(offset.abs().max().item() > 0):
+        raise NotImplementedError(
+            f"[fq] {prefix}: non-zero weight_offset (asymmetric int8) is unsupported; "
+            "add a codec variant in fq/codecs.py instead of silently dequantizing wrong"
+        )
+
+
+def _pick(module: torch.nn.Module, layout: Layout):
+    """Return ``(weight, scale, weight_name, scale_name)`` — names are needed to replace
+    parameters on devices that forbid ``copy_`` into internal-format tensors."""
+    for wname in layout.weight_params:
+        weight = getattr(module, wname, None)
+        if not isinstance(weight, torch.Tensor):
+            continue
+        if not layout.scale_params:  # bf16 host: weight only, no scale parameter
+            return weight, None, wname, None
+        for sname in layout.scale_params:
+            scale = getattr(module, sname, None)
+            if isinstance(scale, torch.Tensor):
+                return weight, scale, wname, sname
+    return None, None, None, None
+
+
+def _to_nd(tensor: torch.Tensor) -> torch.Tensor:
+    """Return an ND view of ``tensor`` (Ascend keeps some weights in FRACTAL_NZ).
+
+    Device->host copies of an internal-format tensor are rejected
+    (``npu_format_cast ... non-contiguous tensor with internal format``), so the
+    tensor must be converted to ND on the device first. ``0`` is ``ACL_FORMAT_ND``.
+    """
+    import torch_npu  # noqa: PLC0415 - optional dependency, only on Ascend
+
+    base = tensor.detach()
+    # The aclnn format cast rejects non-contiguous internal-format tensors, so try the
+    # contiguous variant first and fall back to the raw one.
+    for candidate in (base.contiguous(), base):
+        try:
+            return torch_npu.npu_format_cast(candidate, 0)
+        except Exception:  # noqa: BLE001 - try the next variant
+            continue
+    return base
+
+
+def _cpu(tensor: torch.Tensor | None) -> torch.Tensor | None:
+    """Bring a tensor to host memory, converting device-internal formats to ND first."""
+    if tensor is None:
+        return None
+    if tensor.device.type != "npu":
+        return tensor.detach()
+    try:
+        return tensor.detach().to("cpu")
+    except RuntimeError as exc:  # internal format: convert to ND on the device, then copy
+        if "internal format" not in str(exc):
+            raise
+        return _to_nd(tensor).to("cpu")
+
+
+def _write_back(module: torch.nn.Module, name: str | None, old: torch.Tensor, new_cpu: torch.Tensor) -> None:
+    """Write a re-encoded tensor back, replacing the parameter when in-place is rejected.
+
+    Ascend 950 keeps FP4 expert weights in an internal format where ``copy_`` raises
+    "internal format tensors is not supported ... except device-to-host copies"; replacing
+    the attribute avoids that restriction.
+    """
+    # A scale byte buffer (uint8) must receive the E8M0 *bits*, not the numeric value:
+    # casting float8_e8m0fnu -> uint8 turns every 2**e into 0/1 and silently zeroes
+    # the whole model.
+    if new_cpu.dtype == torch.float8_e8m0fnu and old.dtype == torch.uint8:
+        new_cpu = new_cpu.view(torch.uint8)  # bitcast, not value cast
+    elif new_cpu.dtype == torch.uint8 and old.dtype == torch.float8_e8m0fnu:
+        new_cpu = new_cpu.view(torch.float8_e8m0fnu)
+    value = new_cpu.to(device=old.device, dtype=old.dtype).contiguous()
+    if old.device.type == "npu":
+        try:
+            import torch_npu  # noqa: PLC0415
+
+            want = int(torch_npu.get_npu_format(old))
+            if want != 0:  # the source lives in an internal format (e.g. FRACTAL_NZ)
+                value = torch_npu.npu_format_cast(value.contiguous(), want)
+        except Exception:  # noqa: BLE001 - ND is a valid fallback for most kernels
+            pass
+    try:
+        old.data.copy_(value)
+        return
+    except RuntimeError as exc:
+        if "internal format" not in str(exc) or name is None:
+            raise
+    setattr(module, name, torch.nn.Parameter(value, requires_grad=False))
+
+
+
+def _skip_file(prefix: str, text: str) -> None:
+    """Append a skip reason to a file so it survives any logging configuration."""
+    import os as _os
+
+    path = _os.environ.get("FQ_SKIPS")
+    if not path:
+        trace_path = _os.environ.get("FQ_TRACE")
+        path = f"{trace_path}.skips.txt" if trace_path else ""
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(f"{prefix}\t{text}\n")
+    except OSError:
+        pass
+
+_FQ_INJECTED_COUNT = 0
+
+
+def _limit_reached() -> bool:
+    """Optional cap (``FQ_MAX_MODULES``) for staged rollouts: inject the first N modules only."""
+    import os as _os
+
+    limit = _os.environ.get("FQ_MAX_MODULES")
+    return bool(limit) and _FQ_INJECTED_COUNT >= int(limit)
+
+
+def _inject_segments(module: torch.nn.Module, prefix: str, axis: str, planned, codec,
+                    block_size: int = 0) -> bool:
+    """Quantise a fused linear part by part, each with the codec its layout declares.
+
+    A fused weight (``in_proj_qkvz`` = qkv+z, ``in_proj_ba`` = b+a) is one tensor whose parts can
+    live on different hosts. One codec over the whole tensor would quantise one part with the
+    other part's scheme -- a silent error that still serves. Every part is decoded, quantised and
+    re-encoded on its own, and the trace records one entry per part so the audit can check them.
+    """
+    import time as _time
+
+    from . import trace
+
+    weight = getattr(module, "weight", None)
+    if not isinstance(weight, torch.Tensor):
+        _mark(f"segment-noweight {prefix}")
+        return False
+
+    started = _time.perf_counter()
+    pieces = []
+    for (row_start, row_end, scale_start, scale_end), seg in zip(
+            segments.row_ranges(planned, block_size), planned):
+        lay = build_layout(seg.layout)
+        part_cpu = _cpu(weight[row_start:row_end])
+        scale_cpu = None
+        if lay.scale_params:
+            for name in lay.scale_params:
+                candidate = getattr(module, name, None)
+                if isinstance(candidate, torch.Tensor):
+                    scale_cpu = _cpu(candidate[scale_start:scale_end])
+                    break
+            if scale_cpu is None:
+                # the part claims a quantised host but the module carries no scale for it: say so
+                # instead of counting this segment as injected
+                _mark(f"segment-noscale {prefix} {seg.label} layout={seg.layout}")
+                logger.warning("[fq] %s: segment %s (%s) has no scale; left alone",
+                               prefix, seg.label, seg.layout)
+                return False
+        decoded = (lay.decode(part_cpu, scale_cpu, lay.block_size) if scale_cpu is not None
+                   else lay.decode(part_cpu, lay.block_size))
+        encoded = (codec.encode(codec.fake_quant(decoded), scale_cpu, lay.block_size)
+                   if scale_cpu is not None else codec.encode(codec.fake_quant(decoded), lay.block_size))
+        pieces.append((seg, encoded.to(weight.dtype), row_start, row_end))
+
+    with torch.no_grad():  # write only after every segment encoded successfully
+        for seg, encoded, row_start, row_end in pieces:
+            try:
+                weight[row_start:row_end].copy_(encoded)
+            except RuntimeError:
+                weight.data[row_start:row_end] = encoded
+
+    elapsed = _time.perf_counter() - started
+    rows = int(weight.shape[0])
+    for seg, _, row_start, row_end in pieces:
+        # one record per part, keyed by "<prefix>#<label>": a fused weight would otherwise keep
+        # overwriting one record and the audit could not verify the parts separately
+        trace.record(f"{prefix}#{seg.label}", axis, seg.layout, seg.layout,
+                     int(weight.shape[1]) * seg.rows)
+    trace.record_timing(prefix, axis, "segmented", int(weight.shape[1]) * rows, elapsed, path="cpu")
+    module._fq_injected = True
+    _mark(f"segment-injected {prefix} {segments.describe(planned)}")
+    logger.info("[fq] injected(segments) %s: %s", prefix, segments.describe(planned))
+    return True
+
+
+def inject_module(
+    module: torch.nn.Module, codec: Any, layout: Any, prefix: str, axis: str | None = None
+) -> bool:
+    """Decode -> QDQ -> encode one module in place. Returns True when it injected.
+
+    ``layout`` may be a plain layout name, or a segment spec
+    ``{"segments": [{"label": ..., "layout": ...}, ...]}`` for a fused linear. Fused modules have
+    one weight and no per-part submodules, so the segments are located through the module's
+    ``output_sizes``; when their layouts differ we refuse loudly instead of quantising the whole
+    fused weight with a single codec.
+    """
+    if getattr(module, "_fq_injected", False):
+        return False
+    if segments.declares_segments(layout):
+        try:
+            planned = segments.segment_rows(module, layout)
+        except ValueError as exc:
+            _mark(f"segment-plan-failed {prefix}: {exc}")
+            logger.warning("[fq] %s: fused segments unusable (%s); leaving it native", prefix, exc)
+            return False
+        shared = segments.single_layout(planned)
+        if shared is None:
+            # different hosts per part: quantise them one by one (never one codec for all)
+            block = int(getattr(module, "block_size", 0) or 0)
+            return _inject_segments(module, prefix, axis or prefix, planned, codec, block)
+        logger.info("[fq] %s: fused %s -> one layout %s", prefix, segments.describe(planned), shared)
+        layout = shared
+    global _FQ_INJECTED_COUNT
+    if _limit_reached():
+        return False
+    if getattr(codec, "is_identity", False):
+        # Counterfactual runs must not touch the tensors: a decode->encode round trip
+        # that is *supposed* to be lossless still rewrites bits, and then a broken
+        # assumption looks exactly like a broken model.
+        module._fq_injected = True
+        from . import trace
+
+        trace.record(prefix, axis, layout, "identity", 0)
+        return True
+    lay = build_layout(layout)
+    if not lay.offset_params:
+        _check_offset(module, prefix)
+    weight, scale, wname, sname = _pick(module, lay)
+    offset = None
+    for name in lay.offset_params:
+        candidate = getattr(module, name, None)
+        if isinstance(candidate, torch.Tensor):
+            offset = candidate.data
+            break
+    if weight is None:
+        _mark(f"noweight {prefix}")
+        return False
+    if os.environ.get("FQ_LOG_SHAPES") == "1":
+        logger.info(
+            "[fq] match %s layout=%s weight=%s/%s scale=%s/offset=%s",
+            prefix,
+            lay.name,
+            tuple(weight.shape),
+            weight.dtype,
+            None if scale is None else tuple(scale.shape),
+            None if offset is None else tuple(offset.shape),
+        )
+    if os.environ.get("FQ_LOG_FORMAT") == "1" and weight.device.type == "npu":
+        # which axes are already in a device-internal format at hook time?
+        try:
+            import torch_npu  # noqa: PLC0415
+
+            fmt_w = int(torch_npu.get_npu_format(weight))
+            fmt_s = int(torch_npu.get_npu_format(scale)) if scale is not None else -1
+        except Exception:  # noqa: BLE001
+            fmt_w, fmt_s = -2, -2
+        _skip_file(
+            prefix,
+            f"format axis={axis} layout={lay.name} weight_fmt={fmt_w} scale_fmt={fmt_s} "
+            f"weight={tuple(weight.shape)}",
+        )
+    if os.environ.get("FQ_SHAPES_ONLY") == "1":
+        # diagnostics: collect the real runtime shapes of every matched module,
+        # then decide the codec/layout offline instead of guessing.
+        logger.info(
+            "[fq] shapes %s weight=%s dtype=%s scale=%s",
+            prefix,
+            tuple(weight.shape),
+            weight.dtype,
+            None if scale is None else tuple(scale.shape),
+        )
+        return False
+    if not lay.scale_params:  # bf16 host: QDQ the weight, no scale to re-encode
+        # Load-time injection on a large model is dominated by device<->host copies.
+        # For plain floating-point hosts every codec op works on the device too, so do
+        # the whole QDQ there and copy in place (bf16 copy_ is allowed).
+        if os.environ.get("FQ_DEVICE_QDQ") == "1" and weight.device.type == "npu":
+            # RESERVED for the fused-kernel work: the device path is faster but must stay
+            # byte-identical to the host reference. FQ_QDQ_PARITY=<k> samples k tensors, runs both
+            # paths and falls back when they disagree; until that gate exists the default stays CPU.
+            import time as _time
+
+            with torch.no_grad():
+                try:
+                    _t0 = _time.perf_counter()
+                    quantized = codec.fake_quant(weight.detach())
+                    weight.data.copy_(quantized.to(weight.dtype))
+                except Exception as exc:  # noqa: BLE001 - fall back to the host path
+                    _mark(f"device-qdq-fallback {prefix} {exc}")
+                else:
+                    from . import trace
+
+                    module._fq_injected = True
+                    trace.record(prefix, axis, lay.name, getattr(codec, "describe", lambda: "?")(), weight.numel())
+                    trace.record_timing(prefix, axis, lay.name, weight.numel(),
+                                        _time.perf_counter() - _t0, path="device")
+                    logger.info(
+                        "[fq] injected(device) %s layer=%s layout=%s weights=%d",
+                        getattr(codec, "describe", lambda: "?")(),
+                        prefix,
+                        lay.name,
+                        weight.numel(),
+                    )
+                    return True
+        import time as _time
+
+        _t0 = _time.perf_counter()
+        with torch.no_grad():
+            _write_back(module, wname, weight, codec.fake_quant(_cpu(weight)))
+        from . import trace
+
+        module._fq_injected = True
+        trace.record_timing(prefix, axis, lay.name, weight.numel(),
+                            _time.perf_counter() - _t0, path="cpu")
+        trace.record(prefix, axis, lay.name, getattr(codec, "describe", lambda: "?")(), weight.numel())
+        logger.info(
+            "[fq] injected %s layer=%s layout=%s weights=%d",
+            getattr(codec, "describe", lambda: "?")(),
+            prefix,
+            lay.name,
+            weight.numel(),
+        )
+        return True
+    if scale is None:
+        return False
+    import time as _time
+
+    _t0 = _time.perf_counter()
+    with torch.no_grad():
+        try:
+            decoded = (
+                lay.decode(_cpu(weight), _cpu(scale), _cpu(offset), lay.block_size)
+                if offset is not None
+                else lay.decode(_cpu(weight), _cpu(scale), lay.block_size)
+            )
+        except Exception as exc:  # noqa: BLE001 - unknown runtime shape: skip, do not break the model
+            # Unknown/absorbed layouts (e.g. grouped attn projections in V4.1) are
+            # skipped with their shapes recorded instead of aborting the whole run.
+            detail = (
+                f"layout={lay.name} weight={tuple(weight.shape)} "
+                f"scale={None if scale is None else tuple(scale.shape)}: {exc}"
+            )
+            _mark(f"skip-shape {prefix} {detail}")
+            _skip_file(prefix, detail)
+            return False
+        target = codec.fake_quant(decoded)
+        encoded = lay.encode(target, lay.block_size)
+        requant, new_scale = encoded[0], encoded[1]
+        new_offset = encoded[2] if len(encoded) > 2 else None
+        if requant.shape != weight.shape:
+            raise RuntimeError(
+                f"[fq] {prefix}: re-encoded shape {tuple(requant.shape)} != {tuple(weight.shape)}"
+            )
+        _write_back(module, wname, weight, requant)
+        _write_back(module, sname, scale, new_scale.reshape(scale.shape))
+        if offset is not None and new_offset is not None:
+            _write_back(module, None, offset, new_offset.reshape(offset.shape))
+
+    if os.environ.get("FQ_VERIFY_ROUNDTRIP") == "1":
+        # Read the tensors back the way the kernel will and compare: if the re-encoded
+        # triple does not decode to the target, our layout/encode convention is wrong.
+        with torch.no_grad():
+            w_now, s_now, _, _ = _pick(module, lay)
+            back = (
+                lay.decode(_cpu(w_now), _cpu(s_now), _cpu(offset), lay.block_size)
+                if offset is not None
+                else lay.decode(_cpu(w_now), _cpu(s_now), lay.block_size)
+            )
+        rel = (
+            (target.float() - back.float()).abs().mean() / target.float().abs().mean().clamp_min(1e-9)
+        )
+        _skip_file(prefix, f"roundtrip rel={float(rel):.5f}")
+
+    module._fq_injected = True
+    _FQ_INJECTED_COUNT += 1
+    from . import trace
+
+    trace.record(prefix, axis, lay.name, getattr(codec, "describe", lambda: "?")(), weight.numel())
+    trace.record_timing(prefix, axis, lay.name, weight.numel(), _time.perf_counter() - _t0, path="cpu")
+    logger.info(
+        "[fq] injected %s layer=%s layout=%s weights=%d",
+        getattr(codec, "describe", lambda: "?")(),
+        prefix,
+        lay.name,
+        weight.numel(),
+    )
+    return True
+
+
+class QDQProxy:
+    """Delegating quant method: native execution, one injection at load end."""
+
+    def __init__(
+        self,
+        inner: Any,
+        codec: Any,
+        prefix: str,
+        layout: str,
+        axis: str | None = None,
+        act_codec: Any = None,
+    ) -> None:
+        self.inner = inner
+        self.codec = codec
+        self.prefix = prefix
+        self.layout = layout
+        self.axis = axis
+        # When the configuration asks for an activation target, the QDQ happens here — at the
+        # operator boundary, exactly where a fused kernel would quantise its input — not in a
+        # wrapper around some model-level module.
+        self.act_codec = act_codec
+
+    def __getattr__(self, item: str) -> Any:
+        # create_weights / apply / weight loaders and every future hook stay native.
+        return getattr(self.inner, item)
+
+    def apply(self, layer: torch.nn.Module, *args: Any, **kwargs: Any) -> Any:
+        """Lazy injection: some loaders never call ``process_weights_after_loading``.
+
+        Injecting on the first ``apply`` is safe (weights are loaded by then) and
+        idempotent, so both paths can coexist.
+        """
+        if not getattr(layer, "_fq_injected", False):
+            inject_module(layer, self.codec, self.layout, self.prefix, self.axis)
+        if self.act_codec is not None and args and isinstance(args[0], torch.Tensor):
+            from . import act as act_mod
+            from . import trace
+
+            tensor = args[0]
+            boundary = f"{self.prefix}#act"
+            if not act_mod._already_done(tensor, boundary):
+                quantized = self.act_codec.fake_quant(tensor)
+                act_mod._mark_done(quantized, boundary)
+                trace.record(boundary, self.axis, "act",
+                             getattr(self.act_codec, "describe", lambda: "?")(),
+                             quantized.numel())
+                args = (quantized, *args[1:])
+        return self.inner.apply(layer, *args, **kwargs)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        _mark(f"pwal {self.prefix}")
+        inner_hook = getattr(self.inner, "process_weights_after_loading", None)
+        if inner_hook is not None:
+            inner_hook(layer)
+        inject_module(layer, self.codec, self.layout, self.prefix, self.axis)
