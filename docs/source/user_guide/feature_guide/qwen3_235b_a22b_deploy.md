@@ -1,0 +1,172 @@
+# Deploying and evaluating Qwen3-235B-A22B on Ascend A5
+
+Resource planning and an end-to-end deployment / evaluation recipe for
+Qwen3-235B-A22B (Qwen3Moe) on Ascend 950PR/950DT. Figures come from the model
+config and the `--kv-cache-dtype mxfp8` (QFA) path described in
+[c8_mxfp_bf16_qfa.md](c8_mxfp_bf16_qfa.md); throughput numbers are estimates
+until measured on your hardware.
+
+## 1. Model profile
+
+| Item | Value |
+|---|---|
+| Layers | 94 |
+| Hidden size | 4096 |
+| Attention | 64 Q / 4 KV heads, head_dim 128 (GQA, G=16) |
+| MoE | 128 experts, top-8, moe_intermediate 1536, MoE on every layer |
+| Vocab | 151936 (untied embeddings) |
+| Max positions | 40960 (no rope scaling configured) |
+| Total / active parameters | 235.1B / ~22B (experts are 96.6% of the weights) |
+
+## 2. Weight and disk footprint
+
+| Format | Size | Notes |
+|---|---|---|
+| BF16 | **438 GiB** | 235.1B x 2 bytes; the reference checkpoint |
+| W8A8 MXFP8 | ~235 GiB + scales | produced by AMCT; roughly halves the footprint |
+
+Minimum cards for weights alone is `438 / 96 ~= 4.6`, i.e. at least 5 -- with no
+KV cache headroom. Eight cards is the practical target.
+
+## 3. KV cache
+
+| Metric | BF16 KV | mxfp8 KV |
+|---|---|---|
+| Per token (all 94 layers) | 188.0 KiB | 96.9 KiB |
+| 8K context | 1.47 GiB | 0.76 GiB |
+| 32K context | 5.88 GiB | 3.03 GiB |
+| 40K context (model limit) | **7.34 GiB** | **3.79 GiB** |
+
+One full-context (40K) request costs 7.34 GiB of BF16 KV cache -- this, not the
+weights, is what sets concurrency.
+
+## 4. Memory budget on 8 x 96 GiB (TP=8)
+
+Assuming 6 GiB per card is reserved for activations, graph capture and framework
+overhead:
+
+| Weights | KV dtype | Weights / card | KV budget (8 cards) | 32K concurrency | 40K concurrency |
+|---|---|---|---|---|---|
+| BF16 | BF16 | 54.7 GiB | 282 GiB | ~48 | ~38 |
+| BF16 | mxfp8 (QFA) | 54.7 GiB | 282 GiB | ~93 | ~74 |
+| MXFP8 | mxfp8 | 27.4 GiB | 501 GiB | ~165 | ~132 |
+
+Keeping BF16 weights while switching the KV cache to mxfp8 roughly doubles
+concurrency -- usually a bigger end-to-end win than the ~25-38% attention kernel
+speedup.
+
+## 5. Serving configurations
+
+### 5.1 BF16 weights, BF16 KV, FA attention (baseline)
+
+```bash
+vllm serve <model_path> \
+  --served-model-name qwen3-235b-a22b \
+  --tensor-parallel-size 8 \
+  --max-model-len 32768 \
+  --gpu-memory-utilization 0.9
+```
+
+### 5.2 BF16 weights, mxfp8 KV (QFA opt-in)
+
+```bash
+export VLLM_ASCEND_BF16_QFA=1
+vllm serve <model_path> \
+  --served-model-name qwen3-235b-a22b \
+  --tensor-parallel-size 8 \
+  --max-model-len 32768 \
+  --gpu-memory-utilization 0.9 \
+  --kv-cache-dtype mxfp8 --block-size 512
+```
+
+### 5.3 MXFP8 weights, mxfp8 KV
+
+```bash
+vllm serve <quantized_model_path> \
+  --served-model-name qwen3-235b-a22b \
+  --tensor-parallel-size 8 \
+  --max-model-len 32768 \
+  --gpu-memory-utilization 0.9 \
+  --quantization ascend --kv-cache-dtype mxfp8 --block-size 512
+```
+
+Notes:
+
+- TP=8 gives 8 Q heads and 1 KV head per rank (the 4 KV heads are replicated twice).
+- `--max-model-len` must not exceed 40960: the checkpoint ships no rope scaling.
+- `--block-size` must be a multiple of 512 when mxfp8 KV is enabled.
+- The 235B needs the whole node: any co-tenant workload (a few tens of GiB per card)
+  leaves too little KV budget and the engine will fail its memory check.
+
+## 6. Weight acquisition
+
+Use the ModelScope API listing plus parallel `curl` when the CLI stalls; always
+compare every shard against the API-reported size before serving:
+
+```bash
+BASE=https://modelscope.cn/models/<org>/<model>/resolve/master
+curl -s 'https://modelscope.cn/api/v1/models/<org>/<model>/repo/files?Revision=master&Root=' \
+ | python3 -c "import sys,json;[print(f['Name']) for f in json.load(sys.stdin)['Data']['Files'] if f['Type']=='blob']" > files.txt
+cat files.txt | xargs -P 4 -I{} bash -c 'curl -sL -C - --retry 5 -o "{}" "'$BASE'/{}'"
+```
+
+## 7. Validation before serving
+
+Re-check the attention shape and the QFA path on synthetic tensors first:
+
+```bash
+python benchmarks/bench_c8_mxfp_qfa.py --preset qwen3-235b --cases 2048:2048,512:4096
+```
+
+Expected: FA matches FIA bit-for-bit, QFA within ~5e-2 max error and cos >= 0.999.
+
+## 8. Serving smoke test
+
+```bash
+curl -s localhost:8000/health
+curl -s localhost:8000/v1/models
+curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3-235b-a22b","messages":[{"role":"user","content":"hi"}],"max_tokens":32}'
+```
+
+## 9. Benchmarking
+
+Measure TTFT, TPOT and throughput at several concurrency levels; sweep both KV
+dtypes to quantify the concurrency gain:
+
+```bash
+vllm bench serve \
+  --model qwen3-235b-a22b \
+  --backend openai-chat \
+  --base-url http://127.0.0.1:8000 \
+  --dataset-name random --random-input-len 4096 --random-output-len 256 \
+  --num-prompts 200 --max-concurrency 1,8,32,64
+```
+
+Record per configuration: output tokens/s, TTFT p50/p99, TPOT p50/p99, and the
+largest concurrency that stays within your latency SLO.
+
+## 10. Accuracy evaluation
+
+Point evalscope at the OpenAI-compatible endpoint; clear dead proxies first, use a
+large batch and streaming, and disable thinking for throughput-sensitive runs:
+
+```bash
+env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+  evalscope eval --model qwen3-235b-a22b \
+  --api-url http://127.0.0.1:8000/v1 --api-key EMPTY \
+  --datasets gsm8k,math_500 --limit 200 --batch-size 32 --stream
+```
+
+Suggested order: run the BF16/FA baseline first, then BF16/mxfp8-KV, then MXFP8
+weights. Keep the same prompts, seeds and sampling parameters across runs so the
+only variable is the KV/weight format.
+
+## 11. Acceptance checklist
+
+- [ ] All shards match the ModelScope-reported sizes.
+- [ ] `bench_c8_mxfp_qfa.py --preset qwen3-235b` reproduces the expected errors.
+- [ ] `/v1/models` lists the served name; a 32-token chat completion returns.
+- [ ] KV budget per the table above is met at the target context length.
+- [ ] Accuracy delta between BF16 and mxfp8 KV is inside the agreed budget.
+- [ ] No co-tenant workload shares the node during the measurement.

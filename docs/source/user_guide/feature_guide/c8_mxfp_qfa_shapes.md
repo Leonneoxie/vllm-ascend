@@ -1,5 +1,8 @@
 # C8-MXFP (QFA) call shapes for validated models
 
+For the Qwen3-235B-A22B memory budget and the end-to-end deploy/eval recipe see
+[qwen3_235b_a22b_deploy.md](qwen3_235b_a22b_deploy.md).
+
 Reference geometry for the QFA call on the models validated with
 `benchmarks/bench_c8_mxfp_qfa.py`. Use it to re-check a kernel/interface change
 without re-deriving the shapes.
