@@ -62,6 +62,7 @@ from vllm_ascend.ascend_forward_context import (
 )
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
+    ensure_bf16_v_cache_scale,
     fill_mxfp_v_scale_cache,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
@@ -548,6 +549,8 @@ class NPUModelRunner(GPUModelRunner):
             return
         for layer in self.compilation_config.static_forward_context.values():
             if isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl):
+                # BF16 opt-in path: no ModelSlim recipe created the V scale.
+                ensure_bf16_v_cache_scale(layer)
                 value_scale_cache = layer.kv_cache[3]
                 assert value_scale_cache.shape[0] % num_blocks == 0
                 kernel_blocks_per_page = value_scale_cache.shape[0] // num_blocks

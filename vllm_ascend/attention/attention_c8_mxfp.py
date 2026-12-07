@@ -325,6 +325,37 @@ def fill_mxfp_v_scale_cache(value_scale: torch.Tensor, value_scale_cache: torch.
     value_scale_cache.copy_(value_scale.view(num_kv_heads, v_dim_frags, 1, v_dim_frag_size, 1))
 
 
+def ensure_bf16_v_cache_scale(layer: torch.nn.Module) -> None:
+    """Give a non-quantized layer the neutral V-cache scale the QFA path expects.
+
+    A ModelSlim checkpoint ships a static per-channel E8M0 scale for V. A BF16
+    checkpoint has none, so use the neutral byte 127 (exponent 0 -> scale 1.0):
+    V is then quantized with unit scaling, mirroring the dynamically derived
+    K scales, and the only loss is FP8 rounding of V itself.
+    """
+    if getattr(layer, "v_cache_scale_float_reciprocal", None) is not None:
+        return
+    numel = layer.num_kv_heads * layer.head_size_v
+    device = None
+    for proj_name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+        weight = getattr(getattr(layer, proj_name, None), "weight", None)
+        if weight is not None:
+            device = weight.device
+            dtype = weight.dtype
+            break
+    else:
+        device = torch.device("npu")
+        dtype = torch.bfloat16
+    layer.v_cache_scale = torch.nn.Parameter(
+        torch.full((numel,), 127, dtype=torch.uint8, device=device),
+        requires_grad=False,
+    )
+    layer.v_cache_scale_float_reciprocal = torch.nn.Parameter(
+        torch.ones(numel, dtype=dtype, device=device),
+        requires_grad=False,
+    )
+
+
 def mxfp_k_scale_slot_index(
     slot_mapping: torch.Tensor,
     block_size: int,
@@ -895,6 +926,9 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             )
 
         record_attention_compute_start()
+
+        # BF16 opt-in path: no ModelSlim recipe created the V scale parameter.
+        ensure_bf16_v_cache_scale(layer)
 
         query_mxfp8, query_scale = torch_npu.npu_dynamic_mx_quant(
             query[: attn_metadata.num_actual_tokens],

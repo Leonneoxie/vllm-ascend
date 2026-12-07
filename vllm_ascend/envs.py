@@ -87,6 +87,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     # (safe for Ascend 910B/A3). Set to a positive value to override when
     # auto-detection is unavailable or for debugging UB overflow issues.
     "VLLM_ASCEND_ROPE_UB_SIZE_KB": lambda: int(os.getenv("VLLM_ASCEND_ROPE_UB_SIZE_KB") or 0),
+    # Opt-in: let an unquantized (BF16) checkpoint use the C8-MXFP (QFA) KV
+    # cache path. The QFA kernel derives Q/K scales at runtime, so only the
+    # mxfp8 paged cache and a static V scale are needed; without a ModelSlim
+    # checkpoint the neutral E8M0 value (127, exponent 0 -> scale 1.0) is used.
+    # Default: 0 (disabled). Valid values: 0 or 1. Not sensitive.
+    "VLLM_ASCEND_BF16_QFA": lambda: bool(int(os.getenv("VLLM_ASCEND_BF16_QFA", "0"))),
 }
 
 # end-env-vars-definition

@@ -318,3 +318,69 @@ class TestC8MXFPQfaMetadataPlan(TestBase):
         # was built for has to be the one the main call then uses.
         _, invocations = self._plans([{"mask_mode": 3}])
         self.assertEqual(invocations[0][1]["mask_mode"], 3)
+
+
+class TestBf16QfaOptIn(TestBase):
+    """An unquantized (BF16) checkpoint can opt into the C8-MXFP QFA path.
+
+    The QFA kernel derives Q/K scales at runtime, so a BF16 checkpoint only
+    lacks the static V scale a ModelSlim recipe would have created; the
+    neutral E8M0 byte (127 -> exponent 0 -> scale 1.0) keeps unit scaling.
+    """
+
+    def _selector(self):
+        return SimpleNamespace(
+            use_mla=False,
+            use_sparse=False,
+            use_compress=False,
+            use_pcp=False,
+        )
+
+    def test_flag_selects_the_mxfp8_backend_without_a_quant_recipe(self):
+        from vllm_ascend import envs
+        from vllm_ascend.platform import AscendPlatform
+
+        vllm_config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="mxfp8"))
+        with patch.object(envs, "VLLM_ASCEND_BF16_QFA", True), patch(
+                "vllm_ascend.platform._validate_fa3_backend", return_value=False), patch(
+                "vllm.config.get_current_vllm_config", return_value=vllm_config):
+            backend = AscendPlatform.get_attn_backend_cls(None, self._selector())
+
+        self.assertEqual(
+            backend,
+            "vllm_ascend.attention.attention_c8_mxfp.AscendC8MXFPAttentionBackend",
+        )
+
+    def test_flag_off_keeps_the_default_backend(self):
+        from vllm_ascend import envs
+        from vllm_ascend.device.hardware_profile import AttentionBackendFamily
+        from vllm_ascend.platform import AscendPlatform
+
+        vllm_config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="mxfp8"))
+        profile = SimpleNamespace(attention_backend_family=AttentionBackendFamily.STANDARD)
+        with patch.object(envs, "VLLM_ASCEND_BF16_QFA", False), patch(
+                "vllm_ascend.platform._validate_fa3_backend", return_value=False), patch(
+                "vllm_ascend.platform.get_current_hardware_profile", return_value=profile), patch(
+                "vllm.config.get_current_vllm_config", return_value=vllm_config):
+            backend = AscendPlatform.get_attn_backend_cls(None, self._selector())
+
+        self.assertEqual(backend, "vllm_ascend.attention.attention_v1.AscendAttentionBackend")
+
+    def test_neutral_v_scale_is_created_once(self):
+        from vllm_ascend.attention.attention_c8_mxfp import ensure_bf16_v_cache_scale
+
+        layer = torch.nn.Module()
+        layer.num_kv_heads = 4
+        layer.head_size_v = 128
+        layer.q_proj = torch.nn.Linear(8, 8, bias=False)
+
+        ensure_bf16_v_cache_scale(layer)
+
+        self.assertTrue(torch.all(layer.v_cache_scale.data == 127))
+        self.assertEqual(layer.v_cache_scale.dtype, torch.uint8)
+        self.assertEqual(layer.v_cache_scale.numel(), 4 * 128)
+        self.assertTrue(torch.all(layer.v_cache_scale_float_reciprocal.data == 1.0))
+
+        first = layer.v_cache_scale
+        ensure_bf16_v_cache_scale(layer)
+        self.assertIs(layer.v_cache_scale, first)

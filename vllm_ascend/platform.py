@@ -50,6 +50,8 @@ from vllm_ascend.utils import (
     bootstrap_custom_op_env,
     check_kv_extra_config,
     enable_sfa_dcp_replicated_indexer,
+    bf16_qfa_enabled,
+    is_c8_mxfp_kv_quant,
     is_moe_model,
     model_uses_kpool_indexer,
     model_uses_sfa_sparse,
@@ -253,6 +255,16 @@ class NPUPlatform(Platform):
 
         if not attn_selector_config.use_pcp and _validate_fa3_backend(key, attn_selector_config):
             return "vllm_ascend.attention.fa3_v1.AscendFABackend"
+
+        # Opt-in BF16 -> QFA: an unquantized checkpoint has no ModelSlim scheme
+        # to swap the attention backend via create_weights, so select the
+        # C8-MXFP backend here. Only the mxfp8 KV cache path (block 512) is
+        # affected; MLA/sparse/compress backends keep their own selection.
+        if not use_mla and not use_sparse and not use_compress and bf16_qfa_enabled():
+            from vllm.config import get_current_vllm_config
+
+            if is_c8_mxfp_kv_quant(get_current_vllm_config()):
+                return "vllm_ascend.attention.attention_c8_mxfp.AscendC8MXFPAttentionBackend"
 
         backend_map = {
             (True, False, False): "vllm_ascend.attention.mla_v1.AscendMLABackend",
