@@ -93,6 +93,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     # checkpoint the neutral E8M0 value (127, exponent 0 -> scale 1.0) is used.
     # Default: 0 (disabled). Valid values: 0 or 1. Not sensitive.
     "VLLM_ASCEND_BF16_QFA": lambda: bool(int(os.getenv("VLLM_ASCEND_BF16_QFA", "0"))),
+    # Attention backend override for dense causal attention on A5. Empty (the
+    # default) keeps the standard FIA backend; "OPS_FA" routes attention to
+    # cann_ops_transformer.ops.flash_attn (TND q/out, PA_BBND paged KV, int8
+    # causal mask). Case-insensitive; unknown values are ignored. Not sensitive.
+    "VLLM_ASCEND_ATTN_BACKEND": lambda: os.getenv("VLLM_ASCEND_ATTN_BACKEND", ""),
 }
 
 # end-env-vars-definition

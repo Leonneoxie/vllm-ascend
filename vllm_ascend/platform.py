@@ -31,6 +31,7 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
+import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
@@ -255,6 +256,15 @@ class NPUPlatform(Platform):
 
         if not attn_selector_config.use_pcp and _validate_fa3_backend(key, attn_selector_config):
             return "vllm_ascend.attention.fa3_v1.AscendFABackend"
+
+        # Explicit FA override: route dense causal attention to the
+        # ops-transformer flash_attn operator (A5, non-quantized).
+        if (
+            not use_mla
+            and not use_sparse
+            and str(envs_ascend.VLLM_ASCEND_ATTN_BACKEND).upper() == "OPS_FA"
+        ):
+            return "vllm_ascend.attention.fa_ops_v1.AscendOpsFABackend"
 
         # Opt-in BF16 -> QFA: an unquantized checkpoint has no ModelSlim scheme
         # to swap the attention backend via create_weights, so select the
