@@ -21,7 +21,9 @@ Mask contract (operator-enforced):
 from __future__ import annotations
 
 import torch
+from vllm.logger import logger
 
+import vllm_ascend.envs as envs_ascend
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -181,6 +183,11 @@ class AscendOpsFAImpl(AscendAttentionBackendImpl):
     # dispatch
     # ------------------------------------------------------------------ #
     def forward_impl(self, query, key, value, kv_cache, attn_metadata, output):
+        # Coverage: one line per layer, opt-in via VLLM_ASCEND_ATTN_DEBUG=1.
+        if envs_ascend.VLLM_ASCEND_ATTN_DEBUG and not getattr(self, "_dispatch_logged", False):
+            self._dispatch_logged = True
+            logger.info("[attn-dispatch] backend=fa layer=%s", getattr(self, "_layer_name", None))
+
         num_tokens = query.shape[0]
         state = attn_metadata.attn_state
         k_cache = self.key_cache

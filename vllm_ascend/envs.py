@@ -98,6 +98,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # cann_ops_transformer.ops.flash_attn (TND q/out, PA_BBND paged KV, int8
     # causal mask). Case-insensitive; unknown values are ignored. Not sensitive.
     "VLLM_ASCEND_ATTN_BACKEND": lambda: os.getenv("VLLM_ASCEND_ATTN_BACKEND", ""),
+    # Log one line per attention layer the first time a backend handles it, so
+    # dispatch coverage can be checked from the server log without a profiler
+    # (tools/check_attn_dispatch_log.py). Not sensitive.
+    "VLLM_ASCEND_ATTN_DEBUG": lambda: bool(int(os.getenv("VLLM_ASCEND_ATTN_DEBUG", "0"))),
 }
 
 # end-env-vars-definition

@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch_npu
 from vllm.config import VllmConfig
+from vllm.logger import logger
 from vllm.v1.attention.backend import (  # type: ignore
     AttentionCGSupport,
     AttentionLayer,
@@ -43,6 +44,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
     AscendMetadata,
 )
+import vllm_ascend.envs as envs_ascend
 from vllm_ascend.attention.utils import enable_dcp, enable_pcp, notify_kv_cache_written
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     record_attention_compute_start,
@@ -926,6 +928,11 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             )
 
         record_attention_compute_start()
+
+        # Coverage: one line per layer, opt-in via VLLM_ASCEND_ATTN_DEBUG=1.
+        if envs_ascend.VLLM_ASCEND_ATTN_DEBUG and not getattr(self, "_dispatch_logged", False):
+            self._dispatch_logged = True
+            logger.info("[attn-dispatch] backend=qfa layer=%s", layer.layer_name)
 
         # BF16 opt-in path: no ModelSlim recipe created the V scale parameter.
         ensure_bf16_v_cache_scale(layer)

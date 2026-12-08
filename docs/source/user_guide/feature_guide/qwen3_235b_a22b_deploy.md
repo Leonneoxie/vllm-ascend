@@ -158,6 +158,30 @@ What "full coverage" means here:
 - no FIA (`aclnnFusedInferAttentionScore*`) call remains in an FA/QFA run;
 - for QFA, the count matches on decode as well as prefill steps.
 
+## 7.6 Log-based coverage (no profiler)
+
+A profiler dump is not required to prove coverage. Set the debug flag, send one
+request, and count the log lines:
+
+```bash
+export VLLM_ASCEND_ATTN_DEBUG=1
+vllm serve <model_path> ...
+# (one request, then stop the server)
+python tools/check_attn_dispatch_log.py server.log --backend qfa --layers 94
+```
+
+Each attention layer logs one line the first time it dispatches:
+
+```
+[attn-dispatch] backend=qfa layer=model.layers.0.self_attn.attn
+```
+
+The checker fails when fewer than `--layers` distinct layers are covered, when a
+layer logs without a name, or when a different backend dispatches
+(`--allow-other` relaxes the last rule). This works for FA
+(`--backend fa`) and QFA (`--backend qfa`) alike, costs one log line per layer
+and needs no profiler directory.
+
 ## 8. Serving smoke test
 
 ```bash
