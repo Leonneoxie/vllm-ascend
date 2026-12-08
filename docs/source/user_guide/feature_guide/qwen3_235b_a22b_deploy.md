@@ -59,11 +59,15 @@ speedup.
 
 ### 5.0 Choosing the attention backend
 
-| Backend | Enable with | KV cache | When |
-|---|---|---|---|
-| FIA (default) | -- | BF16 | Reference; no extra switches |
-| FA (ops-transformer flash_attn) | `VLLM_ASCEND_ATTN_BACKEND=OPS_FA` | BF16 | Compare operators, or need the explicit int8 mask semantics |
-| QFA (C8-MXFP) | `VLLM_ASCEND_BF16_QFA=1` + `--kv-cache-dtype mxfp8 --block-size 512` | mxfp8 (4-tuple) | Double concurrency and faster prefill with BF16 weights |
+| Backend | Enable with | KV cache | Weights | Status |
+|---|---|---|---|---|
+| FIA (default) | -- | BF16 | BF16 | validated |
+| FA (ops-transformer flash_attn) | `VLLM_ASCEND_ATTN_BACKEND=OPS_FA` | BF16 | BF16 | validated (matches FIA bit-for-bit) |
+| QFA (C8-MXFP) | `VLLM_ASCEND_BF16_QFA=1` + `--kv-cache-dtype mxfp8 --block-size 512` | mxfp8 (4-tuple) | BF16 | validated |
+| QFA (C8-MXFP) | as above + `--quantization ascend` | mxfp8 (4-tuple) | **MXFP8** | **not validated** -- see 5.4 |
+
+Sections 5.1-5.3 are the supported configurations today. 5.4 needs a converted
+checkpoint and is out of scope for this branch.
 
 FA wins when both FA and QFA are configured; leave only one set. Details:
 [fa_ops_transformer_backend.md](fa_ops_transformer_backend.md),
@@ -102,7 +106,7 @@ vllm serve <model_path> \
   --kv-cache-dtype mxfp8 --block-size 512
 ```
 
-### 5.4 MXFP8 weights, mxfp8 KV
+### 5.4 MXFP8 weights, mxfp8 KV (not validated)
 
 ```bash
 vllm serve <quantized_model_path> \
@@ -112,6 +116,10 @@ vllm serve <quantized_model_path> \
   --gpu-memory-utilization 0.9 \
   --quantization ascend --kv-cache-dtype mxfp8 --block-size 512
 ```
+
+This row is a target, not a supported configuration: it needs an AMCT-converted
+MXFP8 checkpoint and a vllm-ascend MoE quantization path that this branch does
+not ship. Treat any numbers here as unknown until validated on hardware.
 
 Notes:
 
@@ -179,7 +187,7 @@ parameters so that only the attention/KV format changes:
 | 1 | BF16 | BF16 | FIA (default) | Reference accuracy and latency |
 | 2 | BF16 | BF16 | FA | Same numerics as 1 (FA matches FIA bit-for-bit); confirms the operator swap is free |
 | 3 | BF16 | mxfp8 | QFA | ~2x concurrency, 25-38% faster prefill kernel, slightly slower single-token decode, ~5e-2 max error |
-| 4 | MXFP8 | mxfp8 | QFA | ~3.4x concurrency vs 1, decode reads half the weights, accuracy needs sign-off |
+| 4 | MXFP8 | mxfp8 | QFA | **target only** (needs an AMCT checkpoint); ~3.4x concurrency vs 1, decode reads half the weights, accuracy needs sign-off |
 
 For each row record:
 
