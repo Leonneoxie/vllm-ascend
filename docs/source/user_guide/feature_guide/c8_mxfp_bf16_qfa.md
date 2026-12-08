@@ -126,6 +126,10 @@ validated with the benchmark below.
 
 ## Validation must-knows
 
+The BF16-only operator swap lives in
+[fa_ops_transformer_backend.md](fa_ops_transformer_backend.md) (`VLLM_ASCEND_ATTN_BACKEND=OPS_FA`);
+it wins over this QFA opt-in when both are set.
+
 Per-model QFA call shapes (layouts, descale geometry, cache sizes, tensor-parallel
 split) are tabulated in
 [c8_mxfp_qfa_shapes.md](c8_mxfp_qfa_shapes.md). Re-check them after any kernel or

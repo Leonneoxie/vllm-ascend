@@ -57,7 +57,19 @@ speedup.
 
 ## 5. Serving configurations
 
-### 5.1 BF16 weights, BF16 KV, FA attention (baseline)
+### 5.0 Choosing the attention backend
+
+| Backend | Enable with | KV cache | When |
+|---|---|---|---|
+| FIA (default) | -- | BF16 | Reference; no extra switches |
+| FA (ops-transformer flash_attn) | `VLLM_ASCEND_ATTN_BACKEND=OPS_FA` | BF16 | Compare operators, or need the explicit int8 mask semantics |
+| QFA (C8-MXFP) | `VLLM_ASCEND_BF16_QFA=1` + `--kv-cache-dtype mxfp8 --block-size 512` | mxfp8 (4-tuple) | Double concurrency and faster prefill with BF16 weights |
+
+FA wins when both FA and QFA are configured; leave only one set. Details:
+[fa_ops_transformer_backend.md](fa_ops_transformer_backend.md),
+[c8_mxfp_bf16_qfa.md](c8_mxfp_bf16_qfa.md).
+
+### 5.1 BF16 weights, BF16 KV, default FIA
 
 ```bash
 vllm serve <model_path> \
@@ -67,7 +79,18 @@ vllm serve <model_path> \
   --gpu-memory-utilization 0.9
 ```
 
-### 5.2 BF16 weights, mxfp8 KV (QFA opt-in)
+### 5.2 BF16 weights, BF16 KV, FA backend
+
+```bash
+export VLLM_ASCEND_ATTN_BACKEND=OPS_FA
+vllm serve <model_path> \
+  --served-model-name qwen3-235b-a22b \
+  --tensor-parallel-size 8 \
+  --max-model-len 32768 \
+  --gpu-memory-utilization 0.9
+```
+
+### 5.3 BF16 weights, mxfp8 KV (QFA opt-in)
 
 ```bash
 export VLLM_ASCEND_BF16_QFA=1
@@ -79,7 +102,7 @@ vllm serve <model_path> \
   --kv-cache-dtype mxfp8 --block-size 512
 ```
 
-### 5.3 MXFP8 weights, mxfp8 KV
+### 5.4 MXFP8 weights, mxfp8 KV
 
 ```bash
 vllm serve <quantized_model_path> \
@@ -145,6 +168,34 @@ vllm bench serve \
 
 Record per configuration: output tokens/s, TTFT p50/p99, TPOT p50/p99, and the
 largest concurrency that stays within your latency SLO.
+
+## 9.5 Evaluation matrix
+
+Run the four configurations below with identical prompts, seeds and sampling
+parameters so that only the attention/KV format changes:
+
+| # | Weights | KV | Attention | Expected trade-off |
+|---|---|---|---|---|
+| 1 | BF16 | BF16 | FIA (default) | Reference accuracy and latency |
+| 2 | BF16 | BF16 | FA | Same numerics as 1 (FA matches FIA bit-for-bit); confirms the operator swap is free |
+| 3 | BF16 | mxfp8 | QFA | ~2x concurrency, 25-38% faster prefill kernel, slightly slower single-token decode, ~5e-2 max error |
+| 4 | MXFP8 | mxfp8 | QFA | ~3.4x concurrency vs 1, decode reads half the weights, accuracy needs sign-off |
+
+For each row record:
+
+- output tokens/s at concurrency 1 / 8 / 32 / 64,
+- TTFT p50/p99 and TPOT p50/p99,
+- the largest concurrency that holds your latency SLO,
+- the KV budget actually allocated (compare against section 4),
+- task accuracy (section 10) with the same limit and few-shot settings.
+
+Two caveats learned from the kernel-level measurements:
+
+- QFA is only faster while the kernel has enough work. Single-token decode and
+  small per-rank head counts are launch-bound and can be ~10% slower; judge
+  end-to-end, not per-op.
+- FA at the same shapes is numerically identical to FIA, so any accuracy
+  difference in row 2 is a configuration error, not an operator difference.
 
 ## 10. Accuracy evaluation
 
