@@ -23,7 +23,7 @@ until measured on your hardware.
 | Format | Size | Notes |
 |---|---|---|
 | BF16 | **438 GiB** | 235.1B x 2 bytes; the reference checkpoint |
-| W8A8 MXFP8 | ~235 GiB + scales | produced by AMCT; roughly halves the footprint |
+| W8A8 MXFP8 | ~235 GiB + scales | AMCT output; not loadable by this branch for MoE models |
 
 Minimum cards for weights alone is `438 / 96 ~= 4.6`, i.e. at least 5 -- with no
 KV cache headroom. Eight cards is the practical target.
@@ -49,7 +49,6 @@ overhead:
 |---|---|---|---|---|---|
 | BF16 | BF16 | 54.7 GiB | 282 GiB | ~48 | ~38 |
 | BF16 | mxfp8 (QFA) | 54.7 GiB | 282 GiB | ~93 | ~74 |
-| MXFP8 | mxfp8 | 27.4 GiB | 501 GiB | ~165 | ~132 |
 
 Keeping BF16 weights while switching the KV cache to mxfp8 roughly doubles
 concurrency -- usually a bigger end-to-end win than the ~25-38% attention kernel
@@ -64,10 +63,7 @@ speedup.
 | FIA (default) | -- | BF16 | BF16 | validated |
 | FA (ops-transformer flash_attn) | `VLLM_ASCEND_ATTN_BACKEND=OPS_FA` | BF16 | BF16 | validated (matches FIA bit-for-bit) |
 | QFA (C8-MXFP) | `VLLM_ASCEND_BF16_QFA=1` + `--kv-cache-dtype mxfp8 --block-size 512` | mxfp8 (4-tuple) | BF16 | validated |
-| QFA (C8-MXFP) | as above + `--quantization ascend` | mxfp8 (4-tuple) | **MXFP8** | **not validated** -- see 5.4 |
 
-Sections 5.1-5.3 are the supported configurations today. 5.4 needs a converted
-checkpoint and is out of scope for this branch.
 
 FA wins when both FA and QFA are configured; leave only one set. Details:
 [fa_ops_transformer_backend.md](fa_ops_transformer_backend.md),
@@ -106,29 +102,6 @@ vllm serve <model_path> \
   --kv-cache-dtype mxfp8 --block-size 512
 ```
 
-### 5.4 MXFP8 weights, mxfp8 KV (not validated)
-
-```bash
-vllm serve <quantized_model_path> \
-  --served-model-name qwen3-235b-a22b \
-  --tensor-parallel-size 8 \
-  --max-model-len 32768 \
-  --gpu-memory-utilization 0.9 \
-  --quantization ascend --kv-cache-dtype mxfp8 --block-size 512
-```
-
-This row is a target, not a supported configuration: it needs an AMCT-converted
-MXFP8 checkpoint and a vllm-ascend MoE quantization path that this branch does
-not ship. Treat any numbers here as unknown until validated on hardware.
-
-Notes:
-
-- TP=8 gives 8 Q heads and 1 KV head per rank (the 4 KV heads are replicated twice).
-- `--max-model-len` must not exceed 40960: the checkpoint ships no rope scaling.
-- `--block-size` must be a multiple of 512 when mxfp8 KV is enabled.
-- The 235B needs the whole node: any co-tenant workload (a few tens of GiB per card)
-  leaves too little KV budget and the engine will fail its memory check.
-
 ## 6. Weight acquisition
 
 Use the ModelScope API listing plus parallel `curl` when the CLI stalls; always
@@ -150,6 +123,40 @@ python benchmarks/bench_c8_mxfp_qfa.py --preset qwen3-235b --cases 2048:2048,512
 ```
 
 Expected: FA matches FIA bit-for-bit, QFA within ~5e-2 max error and cos >= 0.999.
+
+## 7.5 Profiling: prove FA / QFA actually covers every layer
+
+Numerical checks prove the operator is correct; they do not prove every layer
+dispatches to it. Collect one profiled run and count operators:
+
+```bash
+vllm serve <model_path> ... \
+  --profiler-config.profiler=torch \
+  --profiler-config.torch_profiler_dir=/tmp/attn-prof
+```
+
+Send exactly one request, let it finish, stop the server, then check coverage:
+
+```bash
+# FA run: every attention layer must show up, and no FIA operator may appear
+python tools/check_attn_backend_profile.py /tmp/attn-prof \
+  --backend fa --layers 94 --steps 1
+
+# QFA run (mxfp8 KV): same expectation for the quantized operator
+python tools/check_attn_backend_profile.py /tmp/attn-prof \
+  --backend qfa --layers 94 --steps 1
+```
+
+The checker reads `op_statistic.csv` from the profiler dump, counts the
+FA/QFA/FIA operators, and fails when coverage is below `layers x steps` or when
+another attention operator leaks in (`--allow-extra` relaxes that). For a
+multi-step run set `--steps` to the number of profiled forward steps.
+
+What "full coverage" means here:
+
+- every attention layer dispatches to the configured backend at least once;
+- no FIA (`aclnnFusedInferAttentionScore*`) call remains in an FA/QFA run;
+- for QFA, the count matches on decode as well as prefill steps.
 
 ## 8. Serving smoke test
 
@@ -179,7 +186,7 @@ largest concurrency that stays within your latency SLO.
 
 ## 9.5 Evaluation matrix
 
-Run the four configurations below with identical prompts, seeds and sampling
+Run the three configurations below with identical prompts, seeds and sampling
 parameters so that only the attention/KV format changes:
 
 | # | Weights | KV | Attention | Expected trade-off |
@@ -187,7 +194,6 @@ parameters so that only the attention/KV format changes:
 | 1 | BF16 | BF16 | FIA (default) | Reference accuracy and latency |
 | 2 | BF16 | BF16 | FA | Same numerics as 1 (FA matches FIA bit-for-bit); confirms the operator swap is free |
 | 3 | BF16 | mxfp8 | QFA | ~2x concurrency, 25-38% faster prefill kernel, slightly slower single-token decode, ~5e-2 max error |
-| 4 | MXFP8 | mxfp8 | QFA | **target only** (needs an AMCT checkpoint); ~3.4x concurrency vs 1, decode reads half the weights, accuracy needs sign-off |
 
 For each row record:
 
