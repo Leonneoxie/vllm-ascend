@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .configs.compressed_tensors_config import AscendCompressedTensorsConfig
+    from .configs.fake_quant_pipeline_config import FakeQuantPipelineConfig
     from .configs.fp8_config import AscendFp8Config
     from .configs.modelopt_mxfp8_config import AscendModelOptMxFp8Config
     from .configs.modelslim_config import AscendModelSlimConfig
@@ -34,6 +35,7 @@ __all__ = [
     "AscendCompressedTensorsConfig",
     "AscendFp8Config",
     "AscendModelOptMxFp8Config",
+    "FakeQuantPipelineConfig",
 ]
 
 
@@ -54,4 +56,8 @@ def __getattr__(name: str) -> Any:
         from .configs.modelopt_mxfp8_config import AscendModelOptMxFp8Config
 
         return AscendModelOptMxFp8Config
+    if name == "FakeQuantPipelineConfig":
+        from .configs.fake_quant_pipeline_config import FakeQuantPipelineConfig
+
+        return FakeQuantPipelineConfig
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

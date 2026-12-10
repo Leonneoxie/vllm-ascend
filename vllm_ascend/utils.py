@@ -56,6 +56,9 @@ COMPILATION_PASS_KEY = "graph_fusion_manager"
 ASCEND_QUANTIZATION_METHOD = "ascend"
 COMPRESSED_TENSORS_METHOD = "compressed-tensors"
 FP8_METHOD = "fp8"
+# Version-decoupled fake-quant pipeline (error injection only); registered by
+# vllm_ascend/quantization/configs/fake_quant_pipeline_config.py.
+FAKE_QUANT_PIPELINE_METHOD = "fake_quant_pipeline"
 SOC_VERSION_INFERENCE_SERIES = ["Ascend310P3"]
 REGISTERED_ASCEND_OPS = {}
 

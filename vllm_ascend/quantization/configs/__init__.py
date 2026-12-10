@@ -17,6 +17,7 @@
 """Quantization configuration classes for Ascend NPU."""
 
 from .compressed_tensors_config import AscendCompressedTensorsConfig
+from .fake_quant_pipeline_config import FakeQuantPipelineConfig
 from .fp8_config import AscendFp8Config
 from .modelopt_mxfp8_config import AscendModelOptMxFp8Config
 from .modelslim_config import AscendModelSlimConfig
@@ -26,4 +27,5 @@ __all__ = [
     "AscendFp8Config",
     "AscendModelOptMxFp8Config",
     "AscendModelSlimConfig",
+    "FakeQuantPipelineConfig",
 ]

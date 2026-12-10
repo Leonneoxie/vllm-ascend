@@ -53,6 +53,13 @@ plugins.md029.enabled = false # ol-prefix
 line-length = 120
 # Folder to be modified
 exclude = []
+# The fake-quant core under vllm_ascend/fq/ is a byte-identical vendored
+# fake-quant math + base (single copy, see README.md); do not reformat; patch
+# the overlay and re-copy instead. The access files under quantization/
+# (config + methods/fake_quant_pipeline) are still linted.
+extend-exclude = [
+    "vllm_ascend/fq",
+]
 
 [tool.ruff.lint]
 select = [
