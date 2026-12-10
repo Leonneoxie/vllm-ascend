@@ -191,3 +191,44 @@ def test_the_round_trip_is_idempotent():
 
     assert torch.equal(layer.weight.data, codes)
     torch.testing.assert_close(second, first, rtol=0, atol=0)
+
+
+# ----------------------------------------------------------------------
+# 4. a compressed-tensors static base whose branch key was renamed away
+# ----------------------------------------------------------------------
+
+
+def test_a_static_base_from_a_renamed_config_is_refused():
+    """`AscendW8A8LinearMethod` recovers its scale from the *live* config name.
+
+    Overlay the pipeline and that name is ours, so a compressed-tensors static checkpoint
+    would take ModelSlim's `weight_scale = deq_scale / input_scale` recovery - rewriting
+    `weight_scale` from a `deq_scale` placeholder that no checkpoint tensor loaded. The
+    parameter exists, so nothing raises; this guard is what makes it loud.
+    """
+
+    class RenamedStaticBase:
+        quant_method = "fake_quant_pipeline"
+
+        def process_weights_after_loading(self, layer):
+            raise AssertionError("must not run the ModelSlim recovery")
+
+    profile = host_mod.CompressedTensorsHostProfile(base=RenamedStaticBase())
+    with pytest.raises(NotImplementedError, match="deq_scale"):
+        profile.prepare_weights_after_loading(torch.nn.Module(), None)
+
+
+def test_a_correctly_named_static_base_still_prepares():
+    class StaticBase:
+        quant_method = "compressed-tensors"
+
+        def __init__(self):
+            self.prepared = 0
+
+        def process_weights_after_loading(self, layer):
+            self.prepared += 1
+
+    base = StaticBase()
+    profile = host_mod.CompressedTensorsHostProfile(base=base)
+    profile.prepare_weights_after_loading(torch.nn.Module(), None)
+    assert base.prepared == 1

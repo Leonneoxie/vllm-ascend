@@ -257,7 +257,9 @@ class Int8StaticHostProfile(Int8DynamicHostProfile):
             raise ValueError(
                 f"[fake_quant_pipeline] {type(layer).__name__}: static int8 host expects a "
                 "`deq_scale` parameter. A checkpoint without it is not a static W8A8 layout - "
-                "route the layer to host='int8_dynamic' instead of guessing."
+                "route the layer to host='int8_dynamic' instead of guessing. (A "
+                "compressed-tensors checkpoint belongs on host='compressed-tensors': it stores "
+                "`weight_scale`/`input_scale` and computes the fused scale itself.)"
             )
         deq = deq.data
         if deq.dtype == torch.int64:
@@ -496,6 +498,43 @@ class CompressedTensorsHostProfile(Int8DynamicHostProfile):
 
     def __init__(self, base) -> None:
         super().__init__(base=base)
+
+    def check_static_branch(self) -> None:
+        """Refuse when the base is a static scheme whose branch key is now wrong.
+
+        ``AscendW8A8LinearMethod.process_weights_after_loading`` picks its scale recovery
+        from the **live** quant config:
+
+            if self.quant_method == "compressed-tensors":
+                deq_scale = input_scale * weight_scale        # the CT producer's convention
+            else:
+                weight_scale = deq_scale / input_scale        # ModelSlim's recovery
+
+        ``self.quant_method`` is captured in ``__init__`` from
+        ``get_current_vllm_config().quant_config.get_name()``. This overlay *replaces* that
+        config, so the name is ours and a compressed-tensors static checkpoint takes the
+        ModelSlim branch: it rewrites ``weight_scale`` from a ``deq_scale`` placeholder that
+        no checkpoint tensor ever loaded. The parameter exists (it is declared by
+        ``get_perchannel_param``), so nothing raises - the layer just starts computing with a
+        garbage scale. Fail here instead.
+        """
+        captured = getattr(self.base, "quant_method", None)
+        if captured is None or captured == "compressed-tensors":
+            return
+        raise NotImplementedError(
+            f"[fake_quant_pipeline] compressed-tensors host got a static W8A8 base scheme "
+            f"whose quant_method branch key is {captured!r} instead of 'compressed-tensors'. "
+            "That scheme would take ModelSlim's `weight_scale = deq_scale / input_scale` "
+            "recovery, but a compressed-tensors checkpoint never loads `deq_scale` - the "
+            "rewrite would silently corrupt the weight scale. The overlay renames the quant "
+            "config, which is what loses the original branch key: use host='int8_dynamic' "
+            "for this checkpoint (compressed-tensors int8 weights are per-channel int8 either "
+            "way), or serve it with its native config and inject only the activation axis."
+        )
+
+    def prepare_weights_after_loading(self, layer: torch.nn.Module, scheme) -> None:
+        self.check_static_branch()
+        return super().prepare_weights_after_loading(layer, scheme)
 class DelegatingHostProfile:
     """Host whose numeric format is owned by the checkpoint's own scheme.
 
