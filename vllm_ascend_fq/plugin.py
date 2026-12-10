@@ -33,27 +33,6 @@ _ENV_EXCLUDE = "FQ_EXCLUDE"
 _ENV_MARK = "FQ_MARK"
 
 
-def _semantics() -> dict:
-    """Resolve the injection semantics from the configuration file, with the legacy env as fallback.
-
-    The file wins. A legacy variable that contradicts it raises, because "which of the two did this
-    run actually use" must never be a question. A legacy variable the file does not define is still
-    honoured, but it is marked so the run records the downgrade.
-    """
-    from vllm_ascend.fq import config as fq_config
-
-    path = os.environ.get("FQ_CONFIG") or os.environ.get("FQ_SPEC")
-    document = fq_config.load(path) if path else {}
-    legacy = fq_config.legacy_from_env()
-    merged, downgraded = fq_config.merge(document, legacy)
-    if downgraded:
-        _mark(f"legacy-env {','.join(sorted(downgraded))} (not defined in the configuration)")
-        logger.warning(
-            "[fq] legacy environment variables still drive this run: %s; move them into %s",
-            sorted(downgraded), path or "a configuration file")
-    return merged
-
-
 def _json_env(name: str) -> dict:
     raw = os.environ.get(name)
     if not raw:
@@ -104,9 +83,6 @@ def _pipeline_from_env() -> dict:
                 return json.load(stream)
         except Exception:  # noqa: BLE001
             logger.exception("[fq] bad %s", _ENV_PIPELINE_FILE)
-    configured = _semantics().get("targets")
-    if configured:
-        return {"default": configured["default"]} if isinstance(configured, dict) and "default" in configured else configured
     return _json_env(_ENV_PIPELINE)
 
 
@@ -205,22 +181,7 @@ def build_overlay_class():
 
         @classmethod
         def override_quantization_method(cls, hf_quant_cfg, user_quant, hf_config=None):
-            """Take over when asked, or when the environment asks for an overlay.
-
-            A checkpoint that declares ``quant_method: fp8`` (V4.1) makes vLLM reject
-            ``--quantization fake_quant_overlay`` ("specified in the model config (fp8) does not
-            match the CLI argument"). The supported way in is the override hook: with FQ_* env set
-            we claim the model, and ``FQ_INNER_METHOD`` says which native scheme to delegate to.
-            """
-            if user_quant == OVERLAY_METHOD:
-                return OVERLAY_METHOD
-            if (os.environ.get(_ENV_PIPELINE) or os.environ.get(_ENV_PIPELINE_FILE)
-                    or os.environ.get(_ENV_LAYOUTS)) and hf_quant_cfg:
-                declared = hf_quant_cfg.get("quant_method")
-                if declared and declared != OVERLAY_METHOD:
-                    _mark(f"override {declared} -> {OVERLAY_METHOD} (env)")
-                    return OVERLAY_METHOD
-            return None
+            return OVERLAY_METHOD if user_quant == OVERLAY_METHOD else None
 
         @classmethod
         def from_config(cls, config):
@@ -286,32 +247,14 @@ def build_overlay_class():
             extra = tuple(p for p in os.environ.get(_ENV_EXCLUDE, "").split(",") if p.strip())
             return _axis_for(self._resolve_adapter(), prefix, extra)
 
-        def _codec(self, axis: str, kind: str = "weight"):
+        def _codec(self, axis: str):
             if not self.pipeline:  # some construction paths bypass from_config
                 self.pipeline = _pipeline_from_env()
-            key = (axis, kind)
-            if key not in self._codecs:
+            if axis not in self._codecs:
                 from vllm_ascend.fq.runtime import _codec_for
 
-                self._codecs[key] = _codec_for(self.pipeline, axis, kind=kind)
-            return self._codecs[key]
-
-        def _act_codec(self, axis: str):
-            """The activation codec for an axis, or None when the configuration asks for none."""
-            def _has_act(targets: dict) -> bool:
-                entry = targets.get(axis)
-                if isinstance(entry, dict) and entry.get("act"):
-                    return True
-                default = targets.get("default")
-                return isinstance(default, dict) and bool(default.get("act"))
-
-            if not _has_act((_semantics().get("targets") or {})):
-                return None
-            try:
-                return self._codec(axis, kind="act")
-            except Exception:  # noqa: BLE001 - an act target that cannot be built must be loud
-                logger.exception("[fq] cannot build an activation codec for %s", axis)
-                raise
+                self._codecs[axis] = _codec_for(self.pipeline, axis)
+            return self._codecs[axis]
 
         def _ensure_inner(self) -> None:
             """Build the native config on first use: ModelSlim needs a live vLLM config context."""
@@ -421,24 +364,14 @@ def build_overlay_class():
             # create makes ``param`` the *module* and dies on ``param.data``. Until the proxy learns
             # merged shards, leave those layers completely native and say so.
             if "merged" in type(layer).__name__.lower():
-                # Delegating is the only correct move here: the fused weight and its scales are
-                # created by the native config, so the *only* thing this method must not do is
-                # invent parameters. The QDQ itself is done after loading by the runtime hook
-                # (``process_weights_after_loading`` -> segments), which sees the concrete fused
-                # weight and can split it by ``output_sizes``.
-                if inner is not None:
-                    _mark(f"merged-delegate {prefix} ({type(layer).__name__})")
-                    return inner
                 _mark(f"skip-merged {prefix} ({type(layer).__name__})")
-                logger.warning(
-                    "[fq] %s: merged linear has no native method to delegate to (inner=None); "
-                    "left native", prefix)
+                logger.warning("[fq] %s: merged linear left native (no injection)", prefix)
                 return fallback
             axis = self._axis(prefix)
             if axis is None:
                 return fallback
             adapter = self._resolve_adapter()
-            layout = (_semantics().get("layouts") or {}).get(axis) or adapter.layouts.get(axis)
+            layout = _json_env(_ENV_LAYOUTS).get(axis) or adapter.layouts.get(axis)
             if layout is None:
                 return fallback
             if inner is None and not str(layout).startswith("bf16"):
@@ -452,8 +385,7 @@ def build_overlay_class():
             if inner is None:
                 inner = UnquantizedLinearMethod()
             _mark(f"wrap {axis} {prefix} layout={layout}")
-            return QDQProxy(inner, self._codec(axis), prefix, layout, axis,
-                            act_codec=self._act_codec(axis))
+            return QDQProxy(inner, self._codec(axis), prefix, layout, axis)
 
     FakeQuantOverlayConfig.__name__ = "FakeQuantOverlayConfig"
     FakeQuantOverlayConfig.__qualname__ = "FakeQuantOverlayConfig"
