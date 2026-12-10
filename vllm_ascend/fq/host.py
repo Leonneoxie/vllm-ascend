@@ -38,6 +38,7 @@ __all__ = [
     "IdentityHostProfile",
     "IntHostProfile",
     "Int8DynamicHostProfile",
+    "Int8StaticHostProfile",
     "CompressedTensorsHostProfile",
     "DelegatingHostProfile",
     "moe_param_names",
@@ -202,6 +203,126 @@ class Int8DynamicHostProfile:
     # ------------------------------------------------------------------
     def apply(self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
         return self.base.apply(layer, x, bias)
+
+
+class Int8StaticHostProfile(Int8DynamicHostProfile):
+    """W8A8 static host: per-tensor calibrated activation scale, per-channel int8 weights.
+
+    The **weight layout is identical** to the dynamic host - int8 codes plus a
+    per-output-channel symmetrical scale - so decode/encode stay shared. What differs is
+    where the scale is authoritative, and that difference is why this cannot be the same
+    profile:
+
+    * ``W8A8_DYNAMIC`` stores ``weight_scale``; the kernel takes it directly.
+    * ``W8A8`` (static, ModelSlim) stores ``deq_scale = input_scale * weight_scale`` and
+      **need not store** ``weight_scale`` at all - ``process_weights_after_loading``
+      recovers it as ``deq_scale / input_scale`` (``w8a8_static.py:156``). Decoding from
+      ``weight_scale`` here would read an empty placeholder, because injection runs
+      *before* that recovery step.
+
+    So decode goes through ``deq_scale``, and every write preserves the one invariant the
+    downstream fused quantities depend on:
+
+        input_scale * weight_scale == deq_scale
+
+    That matters beyond ``deq_scale`` itself: the producer folds the layer bias into an
+    int32 ``quant_bias = round(bias / deq_scale)``
+    (``amct_pytorch/optimizer/insert_bias_quant_pass.py:61``), which cannot be recomputed
+    from the layer and is never touched here. Keeping ``deq_scale`` fixed is what keeps it
+    correct.
+
+    The base scheme is the static one, so parameter declaration
+    (``input_scale``/``deq_scale``/``quant_bias``), the post-load preparation and the
+    kernel all stay the vendor's.
+    """
+
+    name = "int8_static"
+
+    def __init__(self, base=None) -> None:
+        if base is None:
+            # Lazily: the w8a8 package imports the fake_quant_pipeline package.
+            from vllm_ascend.quantization.methods.w8a8.w8a8_static import AscendW8A8LinearMethod
+
+            base = AscendW8A8LinearMethod()
+        super().__init__(base=base)
+
+    # ------------------------------------------------------------------
+    # deq_scale is the authority; weight_scale is derived from it
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _deq_scale_float(layer: torch.nn.Module) -> torch.Tensor:
+        """Per-output-channel ``deq_scale`` as float32, unpacking the FP16 bit convention."""
+        deq = getattr(layer, "deq_scale", None)
+        if deq is None:
+            raise ValueError(
+                f"[fake_quant_pipeline] {type(layer).__name__}: static int8 host expects a "
+                "`deq_scale` parameter. A checkpoint without it is not a static W8A8 layout - "
+                "route the layer to host='int8_dynamic' instead of guessing."
+            )
+        deq = deq.data
+        if deq.dtype == torch.int64:
+            # FP16 quant_matmul stores the FP32 bits in the low 32 bits (w8a8_static.py:161).
+            deq = deq.to(torch.int32).view(torch.float32)
+        return deq.reshape(-1).to(torch.float32)
+
+    @staticmethod
+    def _input_scale_float(layer: torch.nn.Module) -> float:
+        scale = getattr(layer, "input_scale", None)
+        if scale is None:
+            raise ValueError(
+                f"[fake_quant_pipeline] {type(layer).__name__}: static int8 host expects a "
+                "per-tensor `input_scale` (the calibrated activation scale). Without it the "
+                "layer is not running static activation quantisation."
+            )
+        value = float(scale.data.reshape(-1)[0].to(torch.float32))
+        if value == 0.0:
+            raise ValueError(
+                f"[fake_quant_pipeline] {type(layer).__name__}: static int8 host got "
+                "input_scale == 0, which cannot describe a real activation range."
+            )
+        return value
+
+    def _weight_scale(self, layer: torch.nn.Module) -> torch.Tensor:
+        """``[out, 1]`` per-channel scale implied by ``deq_scale``, as the host stores it."""
+        scale = (self._deq_scale_float(layer) / self._input_scale_float(layer)).reshape(-1, 1)
+        dtype = getattr(layer.weight_scale, "dtype", torch.float32)
+        return scale.to(dtype)
+
+    def decode_weight(self, layer: torch.nn.Module) -> torch.Tensor:
+        if layer.weight.dtype != torch.int8:
+            raise ValueError(
+                f"[fake_quant_pipeline] {type(layer).__name__}: static int8 host expects an int8 "
+                f"base weight, got {layer.weight.dtype}."
+            )
+        offset = self._offset_float(layer)
+        decoded = (layer.weight.data.to(torch.float32) - offset) * self._weight_scale(layer).to(torch.float32)
+        return decoded.to(torch.bfloat16)
+
+    def encode_weight(self, layer: torch.nn.Module, weight: torch.Tensor) -> None:
+        """Write codes; touch the scales only when the grid actually moved.
+
+        ``deq_scale`` is the checkpoint's authority here, and the producer already folded
+        the layer bias into ``quant_bias = round(bias / deq_scale)``. Rewriting the scale on
+        a round trip that did not change it would perturb that fold for no reason, so the
+        scales are left exactly as loaded unless ``encode_int8_on_grid`` widened a row.
+        """
+        weight_shape = layer.weight.data.shape
+        input_scale = self._input_scale_float(layer)
+        grid = (self._deq_scale_float(layer) / input_scale).reshape(-1, 1)
+        codes, scale = encode_int8_channel_weights(weight, grid, self._offset_float(layer))
+        layer.weight.data = codes.reshape(weight_shape)
+
+        new_grid = scale.reshape(-1).to(torch.float32)
+        if torch.equal(new_grid, grid.reshape(-1)):
+            return  # same grid: leave weight_scale/deq_scale untouched
+
+        layer.weight_scale.data = new_grid.to(layer.weight_scale.dtype).reshape(layer.weight_scale.shape)
+        deq = new_grid * input_scale
+        stored = layer.deq_scale.data
+        if stored.dtype == torch.int64:
+            layer.deq_scale.data = deq.view(torch.int32).to(torch.int64).reshape(stored.shape)
+        else:
+            layer.deq_scale.data = deq.to(stored.dtype).reshape(stored.shape)
 
 
 def _unpack_int4(packed: torch.Tensor, order: str = "low_first") -> torch.Tensor:

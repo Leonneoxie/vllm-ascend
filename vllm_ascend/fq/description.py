@@ -234,10 +234,18 @@ def model_host_layout(model_dir: str) -> dict[str, str] | None:
     return layer_hosts(layout)
 
 
-#: ModelSlim quant types the int8 dynamic host profile can decode. Everything else
-#: (MXFP8 / MXFP4 / W4A16 / FP8 / ...) has its own scale layout and must NOT be decoded
-#: as int8 - that silently mis-scales the weights.
-INT8_HOST_QUANT_TYPES = frozenset({"W8A8", "W8A8_DYNAMIC"})
+#: ModelSlim quant types the int8 host profiles can decode -> the host that owns them.
+#:
+#: The mapping is deliberately **1:1**. Collapsing both onto one name is what made a static
+#: ``W8A8`` checkpoint get the dynamic host's parameter declaration: static also stores a
+#: per-tensor ``input_scale`` and a fused ``deq_scale``, so the two are not interchangeable
+#: even though their weight layout is identical. Everything else (MXFP8 / MXFP4 / W4A16 /
+#: FP8 / ...) has its own scale layout and must NOT be decoded as int8 - that silently
+#: mis-scales the weights.
+INT8_HOST_QUANT_TYPES = {
+    "W8A8_DYNAMIC": "int8_dynamic",
+    "W8A8": "int8_static",
+}
 
 
 #: Runtime module prefixes and checkpoint tensor names disagree on these wrappers
@@ -273,7 +281,7 @@ def layer_hosts(layout: dict[str, str]) -> dict[str, str]:
         if quant_type == "FLOAT":
             host = "bf16"
         elif quant_type in INT8_HOST_QUANT_TYPES:
-            host = "int8"
+            host = INT8_HOST_QUANT_TYPES[quant_type]
         else:
             host = f"unsupported:{quant_type}"
         hosts[prefix] = host

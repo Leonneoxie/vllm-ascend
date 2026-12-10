@@ -19,6 +19,7 @@ the overlay config before ``ModelConfig`` validates the method name.
 """
 
 from .adapters import BUILTIN_ADAPTERS, ModelAdapter, adapter_names, resolve_adapter
+from .description import SCALE_STYLE, producer_of, serve_method
 from .registry import ALGO_REGISTRY, DTYPE_REGISTRY
 
 __all__ = [
@@ -26,6 +27,9 @@ __all__ = [
     "BUILTIN_ADAPTERS",
     "DTYPE_REGISTRY",
     "ModelAdapter",
+    "SCALE_STYLE",
     "adapter_names",
+    "producer_of",
+    "serve_method",
     "resolve_adapter",
 ]
