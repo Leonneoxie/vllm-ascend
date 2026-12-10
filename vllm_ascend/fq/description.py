@@ -125,8 +125,12 @@ STRUCTURAL_EXCLUDE = ("*embed_tokens*", "*lm_head*", "*mtp*")
 #: immediately; a wrong *assumption* about the tensors fails later with a missing-key error.
 #: Measured shapes live in ``references/formats.md`` and ``casebook/models.md``.
 SCALE_STYLE = {
-    "fp8": (".weight_scale_inv",),
-    "deepseek_v4_fp8": (".scale", ".weight_scale"),
+    # A checkpoint key suffix is NOT the loader parameter name: ``fp8_block`` builds a
+    # ``weight_scale_inv`` *parameter*, while the official DeepSeek-V4.1 checkpoint stores the
+    # same scale as ``.scale`` (float8_e8m0fnu, 32x32 tiles) and lets the model loader convert
+    # it. Listing only the parameter spelling reported a false "mismatch" on shipped weights.
+    "fp8": (".weight_scale_inv", ".scale"),
+    "deepseek_v4_fp8": (".scale", ".weight_scale", ".weight_scale_inv"),
     "ascend": (".weight_scale",),
     "mxfp8": (".scale", ".weight_scale"),
     "mxfp4": (".scale", ".weight_scale"),
