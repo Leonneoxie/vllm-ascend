@@ -28,7 +28,7 @@ vllm-ascend/
 | `pipeline.py` | `PipelineConfig`：规则/匹配器/覆盖/向导的完整解析 | 底座 |
 | `description.py` | checkpoint 布局描述：producer、serve method、量化布局、host 布局 | 底座 |
 | `codecs.py` | host 布局的 encode/decode 表（逐字节往返契约） | 底座 |
-| `proxy.py` | **唯一注入器** `inject_module`：decode → QDQ → encode | 底座 |
+| `proxy.py` | **唯一注入器** `inject_weight`：decode → QDQ → encode | 底座 |
 | `segments.py` | 融合层逐段 QDQ（各段宿主不同时） | 底座 |
 | `act.py` | 算子边界激活注入 + 激活观察者 | 底座 |
 | `adapters/` | 模型适配描述：轴名、布局、hook 点 | 底座 |

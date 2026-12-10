@@ -188,7 +188,7 @@ def _scenario_asym_int8() -> None:
     import torch
 
     from vllm_ascend.fq import trace
-    from vllm_ascend.fq.proxy import inject_module
+    from vllm_ascend.fq.proxy import inject_weight
 
     torch.manual_seed(0)
     weight = torch.randint(-127, 127, (64, 128), dtype=torch.int8)
@@ -205,7 +205,7 @@ def _scenario_asym_int8() -> None:
 
     before = decode_int8_asym(weight, scale, offset, 1)
     trace.reset()
-    ok = inject_module(module, _codec("hifp", 4), "int8_per_channel_asym", "layer.asym", "moe_experts")
+    ok = inject_weight(module, _codec("hifp", 4), "int8_per_channel_asym", "layer.asym", "moe_experts")
     after = decode_int8_asym(module.weight.data, module.weight_scale.data, module.weight_offset.data, 1)
     rel = float((after.float() - before.float()).norm() / before.float().norm())
     assert ok, "asym int8 injection did not run"
@@ -218,7 +218,7 @@ def _scenario_asym_int8() -> None:
     module2.weight_scale = torch.nn.Parameter(scale.clone(), requires_grad=False)
     module2.weight_offset = torch.nn.Parameter(offset_orig.clone(), requires_grad=False)
     try:
-        inject_module(module2, _codec("hifp", 4), "int8_per_channel", "layer.sym", "moe_experts")
+        inject_weight(module2, _codec("hifp", 4), "int8_per_channel", "layer.sym", "moe_experts")
         raise AssertionError("symmetric layout must reject a non-zero offset")
     except NotImplementedError:
         print("  asym-int8  symmetric layout rejects non-zero offset (fail-fast OK)")
@@ -230,7 +230,7 @@ def _scenario_e8m0_bitcast() -> None:
     import torch
 
     from vllm_ascend.fq.codecs import decode_mxfp8_in
-    from vllm_ascend.fq.proxy import inject_module
+    from vllm_ascend.fq.proxy import inject_weight
     from vllm_ascend.fq.runtime import _codec_for
 
     in_dim, out_dim, block = 256, 128, 32
@@ -242,7 +242,7 @@ def _scenario_e8m0_bitcast() -> None:
 
     codec = _codec_for({"targets": {"default": {"family": "hifp", "bits": 4}}}, "default")
     target = decode_mxfp8_in(weight, scale, block)
-    ok = inject_module(module, codec, "mxfp8_in", "layer.self_attn.wq_a", "attn_q")
+    ok = inject_weight(module, codec, "mxfp8_in", "layer.self_attn.wq_a", "attn_q")
     assert ok, "e8m0-bitcast: injection was skipped"
 
     new_scale = module.weight_scale.detach()

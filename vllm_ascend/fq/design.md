@@ -9,7 +9,7 @@ checkpoint (只读, 已是某种量化宿主 int8/fp8/mxfp4/mxfp8, 或 bf16)
    │  原生 loader 加载
    ▼
 module.weight (宿主导出, 例如 FM_FRACTAL_NZ 之前仍是 ND)
-   │  proxy.inject_module —— 唯一的注入器
+   │  proxy.inject_weight —— 唯一的注入器
    │    1. decode(weight, scale, ...)     宿主 → 高精度 (bf16/fp32)
    │    2. codec.fake_quant(decoded)      施加目标格式的 QDQ 误差
    │    3. encode(re-quantised)           写回宿主布局 (逐字节往返)
@@ -29,7 +29,7 @@ module.weight (仍是宿主布局, 但数值里已带目标格式误差)
 | 模型事实 | `adapters/` | 每个家族的 hook、模块名 glob、宿主 layout、默认排除——**轴词表单源** |
 | 宿主数学 | `codecs.py` | 每个宿主 layout 的 decode/encode 对（bf16 / int8_per_channel(+asym) / int8_per_group / fp8_block32 / mxfp8 / mxfp8_in / mxfp4_packed）|
 | 目标数学 | `dtypes/` | 目标 family（hifp / mxfp / int，各 4/8 bit）的 `fake_quant` |
-| 注入器 | `proxy.py` | 唯一的 inject_module；融合层走 `segments.py`（按段 decode/QDQ/encode）|
+| 注入器 | `proxy.py` | 唯一的 inject_weight；融合层走 `segments.py`（按段 decode/QDQ/encode）|
 | 专家 | `loaderhook.py` | `*.experts.*` 的逐专家注入（per_expert / stacked）|
 | 激活 | `act.py` | 算子边界的激活 QDQ，幂等 + 必落 `#act` trace |
 | 事实记录 | `trace.py` | `weights`/`acts` 计数、`by_axis`、时间，JSON 落盘 |

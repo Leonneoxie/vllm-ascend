@@ -274,7 +274,7 @@ def _inject_segments(module: torch.nn.Module, prefix: str, axis: str, planned, c
     return True
 
 
-def inject_module(
+def inject_weight(
     module: torch.nn.Module, codec: Any, layout: Any, prefix: str, axis: str | None = None
 ) -> bool:
     """Decode -> QDQ -> encode one module in place. Returns True when it injected.
@@ -511,7 +511,7 @@ class QDQProxy:
         idempotent, so both paths can coexist.
         """
         if not getattr(layer, "_fq_injected", False):
-            inject_module(layer, self.codec, self.layout, self.prefix, self.axis)
+            inject_weight(layer, self.codec, self.layout, self.prefix, self.axis)
         if self.act_codec is not None and args and isinstance(args[0], torch.Tensor):
             from . import act as act_mod
             from . import trace
@@ -532,4 +532,4 @@ class QDQProxy:
         inner_hook = getattr(self.inner, "process_weights_after_loading", None)
         if inner_hook is not None:
             inner_hook(layer)
-        inject_module(layer, self.codec, self.layout, self.prefix, self.axis)
+        inject_weight(layer, self.codec, self.layout, self.prefix, self.axis)

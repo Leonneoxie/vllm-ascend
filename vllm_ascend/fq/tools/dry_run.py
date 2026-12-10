@@ -14,7 +14,7 @@ import argparse
 
 import torch
 
-from vllm_ascend.fq.proxy import inject_module
+from vllm_ascend.fq.proxy import inject_weight
 from vllm_ascend.fq.runtime import _codec_for
 
 #: (name, axis, layout, weight shape, scale shape) in *post-load* form
@@ -60,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
         module = _make(weight_shape, scale_shape)
         before = module.weight.detach().float().clone()
         before_scale = None if scale_shape is None else getattr(module, "weight_scale").detach().clone()
-        ok = inject_module(module, codec, layout, name, axis)
+        ok = inject_weight(module, codec, layout, name, axis)
         after = module.weight.detach().float()
         changed = not torch.equal(before, after)
         scale_changed = (

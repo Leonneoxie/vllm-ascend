@@ -138,7 +138,7 @@ def _qdq_pair(weight, scale, codec, layout: str):
 def inject_experts(layer: torch.nn.Module, spec: dict[str, Any]) -> int:
     """Decode -> QDQ -> encode w13 and w2 of one expert layer. Returns the count."""
     from .adapters import resolve_adapter
-    from .proxy import inject_module
+    from .proxy import inject_weight
     from .runtime import _codec_for
 
     adapter = resolve_adapter(spec.get("model_type"), tuple(spec.get("architectures") or ()))
@@ -154,7 +154,7 @@ def inject_experts(layer: torch.nn.Module, spec: dict[str, Any]) -> int:
     done = 0
     for layout in LAYER_LAYOUTS.get(host, (host,)):
         try:
-            if inject_module(layer, codec, layout, prefix, axis=_TRACE_AXIS):
+            if inject_weight(layer, codec, layout, prefix, axis=_TRACE_AXIS):
                 done += 1
         except NotImplementedError as exc:
             if "no codec" in str(exc):

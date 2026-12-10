@@ -127,7 +127,7 @@ def _codec_for(spec: dict[str, Any], axis: str, kind: str = "weight",
 def inject_model(model: Any, spec: dict[str, Any]) -> int:
     """Walk the built model and inject per declared axis. Returns modules touched."""
     from vllm_ascend.fq.adapters import resolve_adapter
-    from vllm_ascend.fq.proxy import inject_module
+    from vllm_ascend.fq.proxy import inject_weight
 
     adapter = resolve_adapter(spec.get("model_type"), tuple(spec.get("architectures") or ()))
     extra_exclude = tuple(spec.get("exclude") or ())
@@ -154,7 +154,7 @@ def inject_model(model: Any, spec: dict[str, Any]) -> int:
             continue
         codec = codecs.get(axis) or _codec_for(spec, axis)
         codecs[axis] = codec
-        if inject_module(module, codec, layout, name, axis):
+        if inject_weight(module, codec, layout, name, axis):
             touched += 1
     from vllm_ascend.fq import act, trace
 
