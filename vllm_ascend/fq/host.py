@@ -95,21 +95,62 @@ class IdentityHostProfile:
         return F.linear(x, layer.weight, bias)
 
 
-class Int8DynamicHostProfile:
+class _DelegatingWeightProfile:
+    """Shared skeleton for hosts that own storage but delegate declaration and compute.
+
+    A profile in this family never implements a kernel: it decodes the stored weight so the
+    target QDQ runs on real values, re-encodes it back into the host's own layout, and hands
+    parameter declaration / preparation / compute to the host's scheme (``base``). What
+    differs per subclass is only *which* base it needs and how the bytes are decoded -
+    which is why int4 is a **sibling** of int8, not a kind of int8.
+    """
+
+    is_identity = False
+    name = "host"
+
+    def __init__(self, base=None) -> None:
+        if base is None:
+            base = self._default_base()
+        self.base = base
+        self._prepared_layers: set[int] = set()
+
+    def _default_base(self):
+        """The scheme this host delegates to when the caller does not pass one."""
+        raise ValueError(
+            f"[fake_quant_pipeline] {type(self).__name__} needs the checkpoint's own scheme "
+            "(base); this host has no default one."
+        )
+
+    def prepare_weights_after_loading(self, layer: torch.nn.Module, scheme) -> None:
+        """Run the base scheme's preparation (transpose/NZ/scale) exactly once."""
+        key = id(layer)
+        if os.environ.get("FQ_DEBUG"):
+            prefix = getattr(layer, "prefix", type(layer).__name__)
+            already = key in self._prepared_layers
+            print(f"[fq-trace] prepare {prefix} first_time={not already} "
+                  f"weight_shape={tuple(layer.weight.data.shape)}", flush=True)
+        if key in self._prepared_layers:
+            return None
+        self.base.process_weights_after_loading(layer)
+        self._prepared_layers.add(key)
+        return None
+
+    def apply(self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        return self.base.apply(layer, x, bias)
+
+
+class Int8DynamicHostProfile(_DelegatingWeightProfile):
     """W8A8_DYNAMIC host: decode to bf16 for the target QDQ, re-encode to INT8."""
 
     is_identity = False
     name = "int8"
 
-    def __init__(self, base=None) -> None:
-        if base is None:
-            # Imported lazily: the w8a8 package imports the fake_quant_pipeline package,
-            # so a module-level import here is circular.
-            from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
+    def _default_base(self):
+        # Imported lazily: the w8a8 package imports the fake_quant_pipeline package,
+        # so a module-level import here is circular.
+        from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 
-            base = AscendW8A8DynamicLinearMethod()
-        self.base = base
-        self._prepared_layers: set[int] = set()
+        return AscendW8A8DynamicLinearMethod()
 
     # ------------------------------------------------------------------
     # host parameter names: Ascend W8A8 uses weight_offset, compressed-tensors
@@ -184,25 +225,6 @@ class Int8DynamicHostProfile:
         layer.weight.data = codes.reshape(weight_shape)
         layer.weight_scale.data = scale.to(host_scale.dtype).reshape(host_scale.shape)
 
-    def prepare_weights_after_loading(self, layer: torch.nn.Module, scheme) -> None:
-        """Run the base scheme's preparation (transpose/NZ/scale) exactly once."""
-        key = id(layer)
-        if os.environ.get("FQ_DEBUG"):
-            prefix = getattr(layer, "prefix", type(layer).__name__)
-            already = key in self._prepared_layers
-            print(f"[fq-trace] prepare {prefix} first_time={not already} "
-                  f"weight_shape={tuple(layer.weight.data.shape)}", flush=True)
-        if key in self._prepared_layers:
-            return None
-        self.base.process_weights_after_loading(layer)
-        self._prepared_layers.add(key)
-        return None
-
-    # ------------------------------------------------------------------
-    # activation: delegate to the base scheme's own dynamic INT8 quant
-    # ------------------------------------------------------------------
-    def apply(self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
-        return self.base.apply(layer, x, bias)
 
 
 class Int8StaticHostProfile(Int8DynamicHostProfile):
@@ -372,17 +394,21 @@ def check_int4_layout(packed: torch.Tensor, unpacked_last_dim: int) -> None:
         )
 
 
-class IntHostProfile(Int8DynamicHostProfile):
+class IntHostProfile(_DelegatingWeightProfile):
     """INT host whose weight bit-width is a parameter (4 or 8).
 
-    bits=8 reuses the W8A8 dynamic profile unchanged. bits=4 adds packed-int4 decode/encode
-    driven by the layer's own ``packed_dim``/``packed_factor``; the nibble order is never
-    assumed - it is proven byte-exact against the stored tensor at preparation time, and a
+    ``bits=8`` **composes** an :class:`Int8DynamicHostProfile` - the int8 storage and compute
+    are exactly what it needs, so it reuses them instead of inheriting a class it is not a
+    kind of. ``bits=4`` adds packed-int4 decode/encode driven by the layer's own
+    ``packed_dim``/``packed_factor``, and requires the checkpoint's own scheme as ``base``:
+    this vllm-ascend version registers ``W4A16`` for ``moe`` only, so there is no linear
+    scheme to own int4 storage/compute (falling back to the int8 scheme would drive an int4
+    packed weight through an int8 kernel - silently wrong). The nibble order is never
+    assumed: it is proven byte-exact against the stored tensor at preparation time, and a
     layout that cannot be reproduced is refused instead of silently decoded wrong.
     """
 
     def __init__(self, bits: int = 8, base=None, nibble_order: str = "low_first") -> None:
-        super().__init__(base=base)
         if bits not in (4, 8):
             raise ValueError(f"[fake_quant_pipeline] int host supports bits 4 or 8, got {bits}.")
         if nibble_order not in ("low_first", "high_first"):
@@ -392,6 +418,18 @@ class IntHostProfile(Int8DynamicHostProfile):
         self.bits = bits
         self.nibble_order = nibble_order
         self.name = f"int{bits}"
+        if bits == 8:
+            self._int8 = Int8DynamicHostProfile(base=base)
+            super().__init__(base=self._int8.base)
+        else:
+            if base is None:
+                raise ValueError(
+                    "[fake_quant_pipeline] int4 host needs the checkpoint's own scheme (base): "
+                    "'W4A16' is registered for 'moe' only in this vllm-ascend version, so no "
+                    "linear scheme owns the int4 storage/compute."
+                )
+            self._int8 = None
+            super().__init__(base=base)
 
     # -- int4 helpers -----------------------------------------------------
     def _order(self, layer: torch.nn.Module) -> str:
@@ -415,7 +453,7 @@ class IntHostProfile(Int8DynamicHostProfile):
 
     def decode_weight(self, layer: torch.nn.Module) -> torch.Tensor:
         if self.bits == 8:
-            return super().decode_weight(layer)
+            return self._int8.decode_weight(layer)
         order = self._order(layer)
         packed = layer.weight.data
         unpacked = _unpack_int4(packed, order).to(torch.float32)
@@ -442,7 +480,7 @@ class IntHostProfile(Int8DynamicHostProfile):
 
     def encode_weight(self, layer: torch.nn.Module, weight: torch.Tensor) -> None:
         if self.bits == 8:
-            return super().encode_weight(layer, weight)
+            return self._int8.encode_weight(layer, weight)
         order = self._order(layer)
         group = self._group_axis(layer)
         qmax = 7
