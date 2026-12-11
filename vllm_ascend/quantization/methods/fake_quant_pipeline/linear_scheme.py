@@ -280,24 +280,62 @@ class FakeQuantPipelineLinearScheme(AscendLinearScheme):
             return base.get_weight(input_size, output_size, params_dtype)
         return {"weight": torch.empty(output_size, input_size, dtype=params_dtype)}
 
-    def get_pertensor_param(self, params_dtype: torch.dtype, **kwargs: Any) -> dict[str, Any]:
-        """Per-tensor params (``input_scale``/``input_offset``) of the host scheme.
+    def _declare(self, name: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """Ask the host's own scheme to declare ``name``'s parameters; ``{}`` when it has none.
 
-        Empty for every host whose kernel quantizes activations per token, which is
-        why this used to be absent altogether.  A static int8 host needs it: without
-        it the checkpoint's per-tensor activation scale has no parameter to load into.
+        ``{}`` is the base class's default for every parameter family, so an identity
+        (float) host keeps exactly the declaration it had before.
         """
         base = self._host_base()
-        if base is not None:
-            return base.get_pertensor_param(params_dtype, **kwargs)
-        return {}
+        if base is None:
+            return {}
+        return getattr(base, name)(*args, **kwargs)
+
+    def get_pertensor_param(self, params_dtype: torch.dtype, **kwargs: Any) -> dict[str, Any]:
+        """Per-tensor params (``input_scale``/``input_offset``) owned by the host scheme."""
+        return self._declare("get_pertensor_param", params_dtype, **kwargs)
 
     def get_perchannel_param(self, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
-        """Per-output-channel params for the int8 host (delegated to the base scheme)."""
-        base = self._host_base()
-        if base is not None:
-            return base.get_perchannel_param(output_size, params_dtype)
-        return {}
+        """Per-output-channel params (``weight_scale``/``weight_offset``) owned by the host scheme."""
+        return self._declare("get_perchannel_param", output_size, params_dtype)
+
+    def get_pergroup_param(
+        self,
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        layer_type: str | None = None,
+    ) -> dict[str, Any]:
+        """Per-group params (MX / grouped int8) owned by the host scheme.
+
+        Not overridden before, so it fell through to the base class ``{}``: a grouped
+        host's group scales had no parameter to land in, and the failure surfaced inside
+        vLLM's native loader far from the cause.
+        """
+        return self._declare(
+            "get_pergroup_param", input_size, output_size, params_dtype, layer_type=layer_type
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        """Delegate host-owned extras (``group_size``, ``supports_unaligned_tp_groups``, ...).
+
+        The base class cannot enumerate every vendor scheme's vocabulary: vLLM reads
+        ``group_size`` behind a ``hasattr`` guard and the MX scale loader keys off it.
+        Without this, a delegating host's own attributes stay invisible here and the
+        grouped path is skipped silently -- the same class of bug as an undeclared
+        parameter. Only *missing* names are delegated (a name defined here never reaches
+        this method), and ``AttributeError`` is preserved when the host has no base or no
+        such attribute, so ``hasattr`` keeps telling the truth.
+        """
+        if name.startswith("_"):
+            raise AttributeError(name)
+        # This also runs before ``__init__`` finishes (copy/pickle, probing), so read the
+        # profile out of ``__dict__`` rather than through ``self.host_profile``.
+        profile = object.__getattribute__(self, "__dict__").get("host_profile")
+        base = getattr(profile, "base", None) if profile is not None else None
+        if base is None:
+            raise AttributeError(name)
+        return getattr(base, name)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Quantize the host-decoded weight ONCE, then re-encode it in place."""
