@@ -232,6 +232,19 @@ class FakeQuantPipelineLinearScheme(AscendLinearScheme):
                     "(host_scheme) for the compute path."
                 )
             self.host_profile = Int8GroupHostProfile(base=host_scheme)
+        elif host == "int4":
+            # W4A16 exists only as a MoE scheme in this version (`wna16/w4a16.py`
+            # registers "W4A16" for "moe" only), so there is no linear scheme to own the
+            # int4 storage and compute. Handing the profile a base anyway would build the
+            # *int8* dynamic scheme and drive an int4 packed weight through an int8 kernel:
+            # silently wrong is worse than loudly unsupported.
+            raise ValueError(
+                "[fake_quant_pipeline] host='int4' (W4A16 linear) has no scheme in this "
+                "vllm-ascend version: 'W4A16' is registered for 'moe' only, so no linear "
+                "scheme owns the int4 storage/compute. Use host='delegating' when the "
+                "checkpoint's own scheme exists, or inject through the invasive "
+                "(source-inline) route; do not assume the int4 host is wired."
+            )
         elif host == "compressed-tensors":
             from vllm_ascend.fq.host import CompressedTensorsHostProfile
 
