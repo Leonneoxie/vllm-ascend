@@ -10,7 +10,7 @@ The package holds one complete quantisation base and nothing per-route:
   the host-side arithmetic, and the checkpoint description;
 * ``proxy.py`` / ``segments.py`` — the one injector (weight QDQ, fused-layer segmentation);
 * ``act.py`` — the operator-boundary activation injection;
-* ``runtime.py`` / ``api.py`` / ``loaderhook.py`` / ``trace.py`` — how a host gets wired;
+* ``runtime.py`` / ``api.py`` / ``trace.py`` — how a host gets wired;
 * ``config.py`` — the ``fq-config/1`` run document, validated before a weight is touched.
 
 Nothing in this package imports ``vllm`` at module scope: every vllm dependency is
