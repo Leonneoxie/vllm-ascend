@@ -54,7 +54,7 @@
 | `act.py` | 算子边界激活注入 + 激活观察者 | 底座 |
 | `adapters/` | 模型适配描述（轴名、布局、hook 点） | 底座 |
 | `config.py` | `fq-config/1` 运行文档：未知键/不支持的 target 在动权重前就失败 | 底座 |
-| `runtime.py` / `api.py` / `loaderhook.py` / `trace.py` | 宿主接线：wrap load_weights、experts loader、trace | 接线 |
+| `runtime.py` / `api.py` / `trace.py` | 宿主接线：侵入式模型注入、冻结 API、trace | 接线 |
 
 **底座只有这一份。** 接入层不得复制其中任何代码——需要什么就 import 什么。
 

@@ -30,7 +30,7 @@ module.weight (仍是宿主布局, 但数值里已带目标格式误差)
 | 宿主数学 | `codecs.py` | 每个宿主 layout 的 decode/encode 对（bf16 / int8_per_channel(+asym) / int8_per_group / fp8_block32 / mxfp8 / mxfp8_in / mxfp4_packed）|
 | 目标数学 | `dtypes/` | 目标 family（hifp / mxfp / int，各 4/8 bit）的 `fake_quant` |
 | 注入器 | `proxy.py` | 唯一的 inject_weight；融合层走 `segments.py`（按段 decode/QDQ/encode）|
-| 专家 | `loaderhook.py` | `*.experts.*` 的逐专家注入（per_expert / stacked）|
+| 专家 | `quantization/methods/fake_quant_pipeline/moe_scheme.py` | `*.experts.*` 的逐专家注入，由注册 scheme 承担 |
 | 激活 | `act.py` | 算子边界的激活 QDQ，幂等 + 必落 `#act` trace |
 | 事实记录 | `trace.py` | `weights`/`acts` 计数、`by_axis`、时间，JSON 落盘 |
 
