@@ -191,6 +191,12 @@ def build_overlay_class():
             # {"quant_method": "fake_quant_overlay"}, so the native scheme of a *quantized*
             # checkpoint would be lost and every scaled axis would return None (vllm-ascend then
             # asserts ``quant_method is not None``). FQ_INNER_METHOD keeps that information.
+            # Precedence only: explicit configuration wins, otherwise the checkpoint's own
+            # declaration. There is deliberately NO model-family table here - a name that is
+            # right for one vendor's export today is a liability tomorrow, and the runtime has no
+            # evidence to choose between two methods that both claim to support a checkpoint.
+            # ``scripts/derive_spec.py`` surfaces a warning when the declared method does not
+            # describe the checkpoint's experts, and names the knob to set.
             method = (cfg.pop("fq_inner_method", None)
                       or os.environ.get("FQ_INNER_METHOD")
                       or cfg.get("quant_method"))
@@ -212,7 +218,13 @@ def build_overlay_class():
                     inner = get_quantization_config(method).from_config(inner_cfg)
                     _mark(f"inner {method} -> {type(inner).__name__}")
                 except Exception:  # noqa: BLE001 - fall back to unquantized
-                    logger.exception("[fq] cannot build inner config for %r", method)
+                    logger.exception(
+                        "[fq] cannot build inner config for %r; if this checkpoint needs a "
+                        "different native config (e.g. its experts are packed fp4 while the "
+                        "declaration is a generic fp8), set FQ_INNER_METHOD explicitly - the "
+                        "runtime will not guess between two methods that both claim support",
+                        method,
+                    )
                     _mark(f"inner {method} failed")
             return cls(inner=inner, pipeline=pipeline)
 

@@ -124,6 +124,21 @@ def _codec_for(spec: dict[str, Any], axis: str, kind: str = "weight",
     )
 
 
+def resolve_injection_layout(spec: dict[str, Any], adapter: Any, axis: str,
+                             name: str) -> str | None:
+    """Which layout the *model-level* path must decode with.
+
+    ``spec["layouts"]`` comes from the checkpoint (what the file stores); ``adapter.layouts``
+    is the runtime form (what the module holds once the native post-load pass has expanded a
+    32x32 block-FP8 weight and re-quantised it to 1x32). ``inject_model`` runs after that pass,
+    so the adapter wins - using the checkpoint layout there decodes the wrong thing.
+    """
+    return ((spec.get("module_layouts") or {}).get(name)
+            or (spec.get("runtime_layouts") or {}).get(axis)
+            or adapter.layouts.get(axis)
+            or (spec.get("layouts") or {}).get(axis))
+
+
 def inject_model(model: Any, spec: dict[str, Any]) -> int:
     """Walk the built model and inject per declared axis. Returns modules touched."""
     from vllm_ascend.fq.adapters import resolve_adapter
@@ -146,9 +161,7 @@ def inject_model(model: Any, spec: dict[str, Any]) -> int:
             continue
         # a per-module override wins: real checkpoints mix hosts *inside* one axis (dense guard
         # layers stay bf16 while the rest are int8), and one axis-level layout cannot express that
-        layout = ((spec.get("module_layouts") or {}).get(name)
-                  or (spec.get("layouts") or {}).get(axis)
-                  or adapter.layouts.get(axis))
+        layout = resolve_injection_layout(spec, adapter, axis, name)
         if layout is None:
             skipped[f"{name} (no layout for {axis})"] = 1
             continue
