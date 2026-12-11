@@ -13,10 +13,6 @@ config (spec)          who/what/where: axes, layouts, targets, excludes
   └─ trace.py          facts: weights/acts counts, by_axis, JSON dump
 ```
 
-`vllm_ascend_fq/` (separate package) is route A: a `vllm.general_plugins` entry point
-that registers `fake_quant_overlay`; route B is an overlay checkpoint whose
-`config.json` declares that method.
-
 ## Add a model
 1. `python -m vllm_ascend.fq.tools.probe_model --model <ckpt> --keys` (real key patterns);
 2. dump `named_modules()` once; write the three tables (hook / names / layouts)

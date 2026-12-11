@@ -8,7 +8,6 @@
 ```
 vllm-ascend/
 ├── vllm_ascend/fq/          ← 唯一底座（本文件 §2）
-└── vllm_ascend_fq/          ← 接入层 · 非侵入式「注册」示例（§3）
 ```
 
 ## 2. `vllm_ascend/fq/` — 唯一底座
@@ -43,20 +42,10 @@ vllm-ascend/
 **判定**：`dtypes` / `algorithms` / `quantizers` / `registry` / `spec` / `sidecar` / `host` / `pipeline` / `description` / `proxy` / `segments` / `act` / `adapters` / `config` = **能力**；
 `trace` / `runtime` / `loaderhook` / `api` / `compat` = **接线**（把能力接到宿主上）。
 
-## 3. `vllm_ascend_fq/` — 接入层 · 非侵入式「注册」
-
-| 文件 | 职责 |
-|---|---|
-| `__init__.py` | 包标记 |
-| `plugin.py` | `vllm.general_plugins` 入口 → `register_plugin()`：注册一个**委托式** `QuantizationConfig`（保留宿主原生执行，load 时逐轴 QDQ） |
-
-**这一层不含任何量化数学**，全部能力来自 `from vllm_ascend.fq import …`（`QDQProxy` / `resolve_adapter` / `_codec_for` / `config`）。
-
-## 4. 三条「改法」和本仓的对应关系
+## 3. 改法与本仓的对应关系
 
 | 改法 | 代码在哪 | 说明 |
 |---|---|---|
-| 非侵入 · 注册 | `vllm_ascend_fq/plugin.py` | 本仓已带 |
 | 非侵入 · 继承/覆写 | 需在 `vllm_ascend/quantization/{configs,methods}/` 下新增薄文件 | 见 agent 仓 `overlay/` 示例 |
 | 非侵入 · 运行期 hook | `vllm_ascend/fq/runtime.py`（`FQ_SPEC`） | 本仓已带 |
 | 侵入 · 直接改点位 | 直接改宿主文件 | 见 `INTEGRATION.md` §3 |

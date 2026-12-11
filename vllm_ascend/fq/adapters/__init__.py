@@ -1,6 +1,6 @@
 """Per-model adapters: the *only* place that knows model-specific naming.
 
-The generic kernel (rules + codecs + :class:`~..proxy.QDQProxy`) is model
+The generic kernel (rules + codecs + :func:`~..proxy.inject_weight`) is model
 agnostic.  Everything that differs between DeepSeek-V4.1, a V3-style MLA model
 and a plain dense model lives in a :class:`ModelAdapter` descriptor:
 

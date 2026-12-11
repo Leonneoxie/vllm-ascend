@@ -62,19 +62,6 @@
 
 ## 2. 改法一：非侵入式
 
-### 2.1 注册（插件入口）
-
-在 `vllm.general_plugins` 里登记一个入口函数，宿主加载插件时调用它：
-
-```python
-# vllm_ascend_fq/plugin.py
-def register() -> None:
-    from vllm_ascend.fq.runtime import install_from_env
-    install_from_env()          # 读 FQ_SPEC，装 hook
-```
-
-配好 entry point 后，`vllm serve` 不传任何量化参数即可生效；不设 `FQ_SPEC` 时是无副作用的空操作。
-
 ### 2.2 继承 / 覆写（量化方法注册）
 
 按 vllm-ascend 原生量化方法的结构写两个薄文件：
