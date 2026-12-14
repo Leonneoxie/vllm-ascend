@@ -36,6 +36,8 @@ import os
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+import pathlib
+
 import torch
 
 from vllm_ascend.fq.pipeline import (
@@ -69,6 +71,56 @@ SCHEME_NAME = "FAKE_QUANT_PIPELINE"
 # checkpoint or the state dict).
 _FQ_DEBUG = os.environ.get("FQ_DEBUG", "").strip() not in ("", "0", "false")
 _FQ_DEBUG_BUDGET = [0]
+
+
+def _fq_dump_layer(layer: object, where: str, suffix: str = "post") -> None:
+    """Dump the post-preparation tensors for the first N matching layers (diagnostics)."""
+    import os
+
+    out_dir = os.environ.get("FQ_DUMP_DIR")
+    if not out_dir:
+        return
+    needle = os.environ.get("FQ_DUMP_MATCH", "linear_attn")
+    if needle and needle not in where:
+        return
+    budget = int(os.environ.get("FQ_DUMP_LIMIT", "1") or 1)
+    counters = _fq_dump_layer.__dict__.setdefault("_used", {})
+    used = counters.get(suffix, 0)
+    if used >= budget:
+        return
+    counters[suffix] = used + 1
+
+    import json
+
+    import torch
+
+    def _format(tensor):
+        try:
+            import torch_npu
+
+            return int(torch_npu.get_npu_format(tensor))
+        except Exception:  # noqa: BLE001
+            return None
+
+    record = {}
+    for name in ("weight", "weight_scale", "weight_scale_fp32", "weight_offset"):
+        value = getattr(layer, name, None)
+        tensor = getattr(value, "data", value)
+        if not isinstance(tensor, torch.Tensor):
+            continue
+        record[name] = {
+            "shape": list(tensor.shape),
+            "dtype": str(tensor.dtype),
+            "min": float(tensor.float().min()),
+            "max": float(tensor.float().max()),
+            "abs_mean": float(tensor.float().abs().mean()),
+            "contiguous": bool(tensor.is_contiguous()),
+            "npu_format": _format(tensor),
+        }
+    path = pathlib.Path(out_dir) / f"dump-{suffix}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"where": where, "tensors": record}, ensure_ascii=False) + "\n")
 
 
 def _fq_trace(message: str) -> None:
@@ -374,6 +426,7 @@ class FakeQuantPipelineLinearScheme(AscendLinearScheme):
         )
         check_block_alignment(quantizer.codec, weight_shape[-1], where=where)
         decoded = self.host_profile.decode_weight(layer)
+        _fq_dump_layer(layer, where + "#pre", suffix="pre")
         row_parallel_gather = (
             self.tp_size > 1
             and self._is_row_parallel(layer)
@@ -404,6 +457,7 @@ class FakeQuantPipelineLinearScheme(AscendLinearScheme):
             _fq_trace(f"weight {where} host={self.host} spec={spec.describe()} "
                       f"decoded|w|={decoded_mean:.6g} qdq|w|={quantized_mean:.6g} changed={changed}")
         self.host_profile.prepare_weights_after_loading(layer, self)
+        _fq_dump_layer(layer, where)
         setattr(layer, _WEIGHT_QUANTIZER_ATTR, quantizer)
         setattr(layer, _WEIGHT_APPLIED_ATTR, True)
         # Marker value must be the module name (scope rows are modules), not the
