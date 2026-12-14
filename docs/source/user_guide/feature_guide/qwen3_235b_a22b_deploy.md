@@ -182,6 +182,41 @@ layer logs without a name, or when a different backend dispatches
 (`--backend fa`) and QFA (`--backend qfa`) alike, costs one log line per layer
 and needs no profiler directory.
 
+## 7.7 Minimal single-card end-to-end validation
+
+Before reserving the whole node for a 235B run, prove the path end to end on a
+small dense model: one card, a few GiB, a couple of minutes.
+
+Reference run (A5, one 950DT card shared with other workloads, 12.5 GiB free):
+Qwen3-0.6B, 28 layers, 16 Q heads / 8 KV heads / head_dim 128.
+
+```bash
+export VLLM_ASCEND_BF16_QFA=1
+export VLLM_ASCEND_QFA_QSCALE_LAYOUT=tnd      # only if the delivery ships TND
+export VLLM_ASCEND_ATTN_DEBUG=1               # per-layer dispatch log
+vllm serve <small_model> --max-model-len 512 --gpu-memory-utilization 0.11 \
+  --kv-cache-dtype mxfp8 --block-size 512 --enforce-eager --port 8123
+```
+
+Measured:
+
+| Check | Result |
+|---|---|
+| Engine start with mxfp8 KV | OK, 27,648 KV tokens at about 6 GiB |
+| Dispatch coverage | 28/28 layers, all `backend=qfa` |
+| Greedy output, prompt A | baseline FIA: " Paris. The capital of France is also the capital of the Republic of France." <br> QFA: " Paris. The capital of Italy is Rome. The capital of Spain is Madrid." |
+| Greedy output, prompt B | identical (" 1, 2, 3, 4, 5, 6, 7, 8,") |
+
+Reading the results:
+
+- Coverage and startup are the real gates; both pass.
+- Greedy text may diverge after a few tokens because attention runs at 8 bits.
+  Compare logprobs or a scored dataset rather than raw strings when you need an
+  accuracy number.
+- On the same tight card the BF16/FIA configuration needed more memory than the
+  mxfp8/QFA one (the FIA warm-up allocation ran out at 11.9 GiB while QFA fit in
+  about 8 GiB), which is the KV-budget advantage in practice.
+
 ## 8. Serving smoke test
 
 ```bash
