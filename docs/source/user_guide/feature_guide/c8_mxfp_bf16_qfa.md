@@ -88,6 +88,10 @@ Supported:
 
 - Only the `mxfp8` cache dtype is gated; `auto`/`fp8`/`bf16` keep the previous
   behaviour, so the flag is safe to leave exported.
+- `VLLM_ASCEND_QFA_QSCALE_LAYOUT=tnd` pins the query-descaled layout to the
+  prefill template; use it when the delivered operator only ships TND
+  (default `auto` follows the G*Q_S heuristic, details in
+  [c8_mxfp_qfa_shapes.md](c8_mxfp_qfa_shapes.md)).
 - The flag is registered in `vllm_ascend/envs.py` (`VLLM_ASCEND_BF16_QFA`,
   default `0`, values `0`/`1`, not sensitive).
 

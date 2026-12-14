@@ -669,6 +669,9 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         The decision reads the query shape, not the scheduler state, so MTP
         verify steps take the decode layout too.
         """
+        # Operators that only ship the TND template can pin it explicitly.
+        if envs_ascend.VLLM_ASCEND_QFA_QSCALE_LAYOUT.lower() == QFA_LAYOUT_TND.lower():
+            return query_scale, QFA_LAYOUT_TND
         # Head counts that do not split into whole kv-head groups (possible
         # on MTP draft layers) cannot be reshaped; keep TND instead.
         if self.num_kv_heads == 0 or query_scale.shape[1] % self.num_kv_heads != 0:
@@ -676,6 +679,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         group_size = query_scale.shape[1] // self.num_kv_heads
         if group_size * max_seqlen_q > QFA_QSCALE_N2TGD_MAX_G_TIMES_QS:
             return query_scale, QFA_LAYOUT_TND
+        group_size = query_scale.shape[1] // self.num_kv_heads
         # Permute through a uint8 byte view: float8 transpose/contiguous fall
         # back to AICPU. _run_qfa bitcasts back to E8M0 at the call boundary.
         scale_bytes = query_scale.view(torch.uint8)

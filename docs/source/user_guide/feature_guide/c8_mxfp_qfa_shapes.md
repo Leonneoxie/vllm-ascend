@@ -52,6 +52,12 @@ Chosen from `G * max_seqlen_q` against `QFA_QSCALE_N2TGD_MAX_G_TIMES_QS = 80`
 
 With D=128, `D//64 = 2`, so the last two axes are `(2, 2)`.
 
+If the delivered operator only implements the TND template, pin it with
+`VLLM_ASCEND_QFA_QSCALE_LAYOUT=tnd` (registered in `vllm_ascend/envs.py`;
+`auto` is the default heuristic above, `n2tgd` forces the decode layout, and
+unknown values behave like `auto`). Both layouts carry identical scales, so this
+is a kernel-selection switch, not a numerical one.
+
 ### mask mode
 
 | Condition | mask_mode | attn_mask |

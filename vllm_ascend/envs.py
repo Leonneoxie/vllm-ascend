@@ -102,6 +102,20 @@ env_variables: dict[str, Callable[[], Any]] = {
     # dispatch coverage can be checked from the server log without a profiler
     # (tools/check_attn_dispatch_log.py). Not sensitive.
     "VLLM_ASCEND_ATTN_DEBUG": lambda: bool(int(os.getenv("VLLM_ASCEND_ATTN_DEBUG", "0"))),
+    # QFA query-descaled layout. "auto" (default) follows the operator's
+    # G*Q_S <= 80 heuristic: N2TGD for decode/MTP verify, TND for prefill.
+    # "tnd" always uses TND (Q_T, Q_N, D//64, 2), which is also the fallback
+    # when the operator only ships the prefill template; "n2tgd" forces the
+    # decode layout where whole GQA groups exist. Case-insensitive; unknown
+    # values behave like "auto". Not sensitive.
+    "VLLM_ASCEND_QFA_QSCALE_LAYOUT": lambda: os.getenv("VLLM_ASCEND_QFA_QSCALE_LAYOUT", "auto"),
+    # QFA query-descaled layout. "auto" (default) follows the operator's
+    # G*Q_S <= 80 heuristic: N2TGD for decode/MTP verify, TND for prefill.
+    # "tnd" always uses TND (Q_T, Q_N, D//64, 2), which is also the fallback
+    # when the operator only ships the prefill template; "n2tgd" forces the
+    # decode layout where whole GQA groups exist. Case-insensitive; unknown
+    # values behave like "auto". Not sensitive.
+    "VLLM_ASCEND_QFA_QSCALE_LAYOUT": lambda: os.getenv("VLLM_ASCEND_QFA_QSCALE_LAYOUT", "auto"),
 }
 
 # end-env-vars-definition
