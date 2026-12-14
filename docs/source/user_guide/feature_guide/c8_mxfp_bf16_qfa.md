@@ -130,6 +130,9 @@ validated with the benchmark below.
 
 ## Validation must-knows
 
+End-to-end and TND-only deliveries: follow
+[qfa_tnd_adaptation_guide.md](qfa_tnd_adaptation_guide.md).
+
 The BF16-only operator swap lives in
 [fa_ops_transformer_backend.md](fa_ops_transformer_backend.md) (`VLLM_ASCEND_ATTN_BACKEND=OPS_FA`);
 it wins over this QFA opt-in when both are set.

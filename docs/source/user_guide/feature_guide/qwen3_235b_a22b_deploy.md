@@ -217,6 +217,21 @@ Reading the results:
   mxfp8/QFA one (the FIA warm-up allocation ran out at 11.9 GiB while QFA fit in
   about 8 GiB), which is the KV-budget advantage in practice.
 
+Graph mode was validated on the same setup by dropping `--enforce-eager`:
+
+| Check | Result |
+|---|---|
+| Default `FULL_AND_PIECEWISE` | full decode graphs captured, 35/35 shapes |
+| Capture time | 124 s |
+| KV tokens at `--gpu-memory-utilization 0.10` | 88,576 |
+| Output vs eager | identical |
+| Dispatch coverage | 28/28 layers (emitted at capture time) |
+| Errors | none |
+
+Budget about 2 GiB extra for capture: at 13 GiB free, 0.10 started and 0.12
+failed the free-memory check. The full procedure is in
+[qfa_tnd_adaptation_guide.md](qfa_tnd_adaptation_guide.md).
+
 ## 8. Serving smoke test
 
 ```bash
