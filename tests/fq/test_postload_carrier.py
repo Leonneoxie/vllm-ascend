@@ -40,15 +40,7 @@ def _load():
             return "weights"
 
     class _Registry:
-        @classmethod
-        def get_supported_archs(cls):
-            return ["FakeModel", "BrokenModel"]
-
-        @classmethod
-        def load_model_cls(cls, arch):
-            if arch == "BrokenModel":
-                raise RuntimeError("optional model is broken")
-            return FakeModel
+        resolve_model_cls = staticmethod(lambda arch, *a, **k: FakeModel)
 
     registry_mod = types.ModuleType("vllm.model_executor.models.registry")
     registry_mod.ModelRegistry = _Registry

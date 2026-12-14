@@ -65,24 +65,33 @@ def wrap_load_weights(cls: type, spec: dict) -> bool:
     return True
 
 
-def install(spec: dict) -> int:
-    """Install the carrier on every model class that can be served.
+_REGISTRY_HOOK_ATTR = "_fq_registry_hooked"
 
-    Returns the number of classes wrapped. Classes are discovered lazily via the model registry
-    so this does not import every model implementation eagerly.
+
+def install(spec: dict) -> int:
+    """Hook the model registry so the resolved class gets the carrier.
+
+    vLLM exposes ``ModelRegistry.resolve_model_cls(arch)``; wrapping that call is enough and it
+    avoids importing every model implementation up front (386 registrations on this version).
     """
     from vllm.model_executor.models.registry import ModelRegistry
 
-    installed = 0
-    for arch in ModelRegistry.get_supported_archs():
-        try:
-            cls = ModelRegistry.load_model_cls(arch)
-        except Exception:  # noqa: BLE001 - a broken optional model must not block install
-            continue
-        if cls is not None and wrap_load_weights(cls, spec):
-            installed += 1
-    logger.info("[fq] carrier installed on %d model class(es)", installed)
-    return installed
+    if getattr(ModelRegistry, _REGISTRY_HOOK_ATTR, False):
+        return 0
+    original = ModelRegistry.resolve_model_cls
+
+    @functools.wraps(original)
+    def patched(arch, *args, **kwargs):
+        cls = original(arch, *args, **kwargs)
+        target = cls[0] if isinstance(cls, tuple) else cls
+        if isinstance(target, type):
+            wrap_load_weights(target, spec)
+        return cls
+
+    setattr(ModelRegistry, "resolve_model_cls", patched)
+    setattr(ModelRegistry, _REGISTRY_HOOK_ATTR, True)
+    logger.info("[fq] carrier armed: the resolved model class is wrapped on first use")
+    return 1
 
 
 def install_from_env() -> bool:
