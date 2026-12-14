@@ -134,6 +134,10 @@ MATCH_KEYS = ("name", "type", "regex", "glob")
 _BODY_KEYS = ("default", "rules", "exclude", "sidecar", "host", "hosts", "structural")
 #: Removed feature; still recognised so a stale config fails with a clear reason.
 _REMOVED_BODY_KEYS = ("source", "inject")
+#: Keys vLLM itself requires in ``quantization_config``; they are not pipeline settings.
+#: ``quant_method`` is mandatory there, so rejecting it would make the registered scheme
+#: impossible to select from a checkpoint's own config.json.
+_META_BODY_KEYS = ("quant_method",)
 _OVERRIDE_KEYS = ("weight", "act", "stages", "params", "baseline")
 _AXIS_KEYS = ("family", "bits", "block_size", "scale_dtype", "scale_rule")
 _CODEC_PARAMS_KEY = "codec"
@@ -723,6 +727,7 @@ def parse_pipeline_config(raw: Mapping[str, Any] | None) -> PipelineConfig:
         )
     if not isinstance(body, Mapping):
         raise ValueError(f"[quant_pipeline] 'quant_pipeline' must be an object, got {type(body).__name__}.")
+    body = {key: value for key, value in body.items() if key not in _META_BODY_KEYS}
     removed = sorted(set(body) & set(_REMOVED_BODY_KEYS))
     if removed:
         raise ValueError(

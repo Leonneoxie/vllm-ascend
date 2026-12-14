@@ -149,3 +149,16 @@ def test_the_scheme_is_registered_for_linear_and_moe() -> None:
             f"{path.name} must register SCHEME_NAME for {layer_type!r}; the terminal route is "
             "selected by --quantization, so an unregistered scheme is unreachable"
         )
+
+
+def test_the_vllm_required_quant_method_key_is_tolerated() -> None:
+    """A checkpoint's own config.json must be able to select the registered scheme.
+
+    vLLM requires ``quant_method`` inside ``quantization_config``; the pipeline parser must
+    ignore that key instead of rejecting it as an unknown setting.
+    """
+    meta = _str_tuple(_tree(PIPELINE), "_META_BODY_KEYS")
+    assert "quant_method" in meta, "_META_BODY_KEYS must list quant_method"
+    assert "if key not in _META_BODY_KEYS" in PIPELINE.read_text(encoding="utf-8"), (
+        "parse_pipeline_config must filter the metadata keys before validating"
+    )
