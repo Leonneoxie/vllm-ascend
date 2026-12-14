@@ -131,9 +131,18 @@ __all__ = [
 #: ``type`` matchers are compared against ``type(layer).__name__``.
 LAYER_TYPE_KEY = "type"
 MATCH_KEYS = ("name", "type", "regex", "glob")
-_BODY_KEYS = ("default", "rules", "exclude", "sidecar", "host", "hosts", "structural")
+_BODY_KEYS = ("default", "rules", "exclude", "sidecar", "host", "hosts", "scope", "structural")
 #: Removed feature; still recognised so a stale config fails with a clear reason.
 _REMOVED_BODY_KEYS = ("source", "inject")
+#: ``scope`` selects *which* points are injected:
+#:
+#: * ``"all"`` (default) - every point a rule/``default`` selects;
+#: * ``"checkpoint"`` - only the points the reference checkpoint itself declares as quantized
+#:   (``quant_model_description.json`` non-``FLOAT``). Use this to compare fake-quant against a
+#:   real quant scheme at the same points; unquantized modules keep their native path, which is
+#:   also what keeps custom kernels (e.g. the GDN projection) working.
+_SCOPES = ("all", "checkpoint")
+
 #: Keys vLLM itself requires in ``quantization_config``; they are not pipeline settings.
 #: ``quant_method`` is mandatory there, so rejecting it would make the registered scheme
 #: impossible to select from a checkpoint's own config.json.
@@ -579,6 +588,7 @@ class PipelineConfig:
     #: Structural insertion points (not on the Layer boundary), keyed by hook
     #: name (e.g. ``absorbed_weight``). Each value is a full :class:`LayerSpec`.
     structural: dict[str, LayerSpec] = field(default_factory=dict)
+    scope: str = "all"
 
     def resolve_host(self, prefix: str, layer_type: str | None = None) -> tuple[Mapping[str, Any] | None, Mapping[str, Any] | None] | None:
         """Host format for one (prefix, axis), most specific rule first; ``None`` = no rule.
@@ -687,6 +697,14 @@ def _parse_excludes(raw: Any) -> tuple[Matcher, ...]:
 WIRED_STRUCTURAL_HOOKS = ("absorbed_weight",)
 
 
+def _parse_scope(raw: Any) -> str:
+    if raw is None:
+        return "all"
+    if raw not in _SCOPES:
+        raise ValueError(f"[quant_pipeline] scope must be one of {list(_SCOPES)}, got {raw!r}.")
+    return raw
+
+
 def _parse_structural(raw: Any, default: LayerOverrides | None) -> dict[str, LayerSpec]:
     """Parse ``quant_pipeline.structural``: hook name -> full LayerSpec."""
     if raw is None:
@@ -749,6 +767,7 @@ def parse_pipeline_config(raw: Mapping[str, Any] | None) -> PipelineConfig:
         host=_parse_host(body.get("host")),
         hosts=_parse_hosts(body.get("hosts")),
         structural=_parse_structural(body.get("structural"), default),
+        scope=_parse_scope(body.get("scope")),
     )
 
 

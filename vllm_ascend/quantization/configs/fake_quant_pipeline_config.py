@@ -185,7 +185,19 @@ def _check_host_supported(host: str, prefix: str) -> str:
 QUANTIZATION_METHOD = FAKE_QUANT_PIPELINE_METHOD
 
 
+#: Fused projections: the description names their halves, never the fused module. A fused
+#: module is a quantized point only when **every** half is, so a mixed fusion stays native.
+_FUSED_HALVES = {
+    "qkv_proj": ("q_proj", "k_proj", "v_proj"),
+    "gate_up_proj": ("gate_proj", "up_proj"),
+    "in_proj_qkvz": ("in_proj_qkv", "in_proj_z"),
+    "in_proj_ba": ("in_proj_b", "in_proj_a"),
+}
+
+
 @register_quantization_config(QUANTIZATION_METHOD)
+
+
 class FakeQuantPipelineConfig(QuantizationConfig):
     """Quantization config for the fake-quant pipeline (error injection only)."""
 
@@ -264,6 +276,10 @@ class FakeQuantPipelineConfig(QuantizationConfig):
             return None
 
         if isinstance(layer, LinearBase):
+            if self.pipeline.scope == "checkpoint" and not self._is_quantized_point(prefix):
+                # Not a point the reference scheme quantized: keep the native path untouched so
+                # the comparison is at the same points and custom kernels stay valid.
+                return None
             spec = self.pipeline.resolve(prefix, type(layer).__name__)
             if spec is None:
                 # Fail closed on a stored low-precision layer. This config replaces the
@@ -448,6 +464,54 @@ class FakeQuantPipelineConfig(QuantizationConfig):
         # Attention / KV-cache and everything else stays unquantized for now.
         return None
 
+    def _quantized_points(self) -> set[str]:
+        """Module prefixes the reference checkpoint declares as quantized (raw + normalized)."""
+        cached = getattr(self, "_quantized_points_cache", None)
+        if cached is not None:
+            return cached
+        from vllm_ascend.fq.description import normalize_prefix
+
+        layout = self._load_host_map() or {}
+        quantized = ("int8_dynamic", "int8_static")
+        points: set[str] = set()
+        for prefix, host in layout.items():
+            if host not in quantized:
+                continue
+            # ``layer_hosts`` keys are already module prefixes (the ``.weight`` suffix is gone)
+            # and it also stores a wrapper-insensitive alias, so both forms are present.
+            points.add(prefix)
+            points.add(normalize_prefix(prefix))
+        self._quantized_points_cache = points
+        return points
+
+    def _is_quantized_point(self, prefix: str) -> bool:
+        """Whether the reference checkpoint quantized this module.
+
+        Measured on Qwen3.6-27B-w8a8:
+        * a FLOAT module still has a layout entry (``bf16``), so only an int8 host counts;
+        * fused projections never appear in the description by name. A fused module counts as
+          quantized only when **every half** is: ``in_proj_qkvz`` = in_proj_qkv (W8A8) +
+          in_proj_z (W8A8) qualifies, while ``in_proj_ba`` = in_proj_b + in_proj_a (both FLOAT)
+          must stay native.
+        """
+        layout = self._load_host_map()
+        if not layout:
+            return True  # no description to align with: keep the configured scope
+        from vllm_ascend.fq.description import normalize_prefix
+
+        points = self._quantized_points()
+
+        def declared(name: str) -> bool:
+            return name in points or normalize_prefix(name) in points
+
+        if declared(prefix):
+            return True
+        halves = _FUSED_HALVES.get(prefix.rsplit(".", 1)[-1])
+        if not halves:
+            return False
+        parent = prefix.rsplit(".", 1)[0]
+        return all(declared(f"{parent}.{half}") for half in halves)
+
     def _refine_int8_host(self, prefix: str, host: str) -> str:
         """Turn the int8 *family* pin into the concrete host the checkpoint actually uses.
 
@@ -467,7 +531,7 @@ class FakeQuantPipelineConfig(QuantizationConfig):
         layout = self._load_host_map()
         if not layout:
             return host
-        from ..fake_quant_pipeline.description import normalize_prefix
+        from vllm_ascend.fq.description import normalize_prefix
 
         detected = layout.get(prefix) or layout.get(normalize_prefix(prefix))
         return detected if detected in ("int8_dynamic", "int8_static") else host
@@ -494,7 +558,7 @@ class FakeQuantPipelineConfig(QuantizationConfig):
         layout = self._load_host_map()
         if not layout:
             return "bf16"
-        from ..fake_quant_pipeline.description import normalize_prefix
+        from vllm_ascend.fq.description import normalize_prefix
 
         def lookup(name: str) -> str | None:
             return layout.get(name) or layout.get(normalize_prefix(name))

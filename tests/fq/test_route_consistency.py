@@ -34,7 +34,7 @@ if not LINEAR.is_file():
 
 
 def _tree(path: Path) -> ast.Module:
-    return ast.parse(path.read_text(encoding="utf-8"))
+    return ast.parse(path.read_text(encoding="utf-8-sig"))  # UTF-8 BOM is legal in Python source
 
 
 def _assigned_value(tree: ast.Module, name: str) -> ast.expr | None:
@@ -162,3 +162,54 @@ def test_the_vllm_required_quant_method_key_is_tolerated() -> None:
     assert "if key not in _META_BODY_KEYS" in PIPELINE.read_text(encoding="utf-8"), (
         "parse_pipeline_config must filter the metadata keys before validating"
     )
+
+
+def _declared_extensions() -> set[str]:
+    """Compiled modules declared in setup.py.
+
+    They are built at install time, so a source checkout has no ``.py`` for them; inside the
+    container the ``.so`` travels with the copied workspace, which is why the copy works out
+    of the box. Reading the declaration keeps this audit truthful instead of guessing.
+    """
+    tree = _tree(ROOT / "setup.py")
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) in ("CMakeExtension", "Extension"):
+            for keyword in node.keywords:
+                value = keyword.value
+                if keyword.arg == "name" and isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    found.add(value.value)
+    return found
+
+
+def test_every_import_target_exists() -> None:
+    """A dead import hides behind a branch no test walks — exactly how int4 stayed dead."""
+    missing: list[str] = []
+    extensions = _declared_extensions()
+    for path in PKG.rglob("*.py"):
+        tree = _tree(path)
+        pkg = path.relative_to(ROOT).with_suffix("").parts[:-1]
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                targets = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module.split(".") if node.module else []
+                if node.level:
+                    base = pkg[: len(pkg) - (node.level - 1)]
+                    module = list(base) + module
+                # only the module must exist; imported names may be symbols
+                targets = [".".join(module)]
+            else:
+                continue
+            for target in targets:
+                if not target.startswith("vllm_ascend") or target in extensions:
+                    continue
+                module = ROOT.joinpath(*target.split("."))
+                if module.with_suffix(".py").is_file() or (module / "__init__.py").is_file():
+                    continue
+                if module.parent.is_dir() and any(
+                    c.suffix in (".so", ".pyd") for c in module.parent.glob(module.name + ".*")
+                ):
+                    continue  # compiled extension module
+                missing.append(f"{path.relative_to(ROOT)}: {target}")
+    assert not missing, "imports point at modules that do not exist: " + "; ".join(sorted(set(missing))[:5])
