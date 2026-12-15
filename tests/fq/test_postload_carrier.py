@@ -59,10 +59,19 @@ def _load():
         return 3
 
     runtime.inject_model = inject_model
+    fq_pkg = types.ModuleType("vllm_ascend.fq")
+    api = types.ModuleType("vllm_ascend.fq.api")
+    #: carry() calls the frozen api surface; resolve inject_model through the runtime
+    #: module at call time so tests can still patch it there (e.g. the boom case).
+    api.inject_weights = lambda model, spec=None: runtime.inject_model(
+        model, spec if spec is not None else {})
+    fq_pkg.api = api
+    fq_pkg.runtime = runtime
     sys.modules.update({
         "vllm_ascend": types.ModuleType("vllm_ascend"),
-        "vllm_ascend.fq": types.ModuleType("vllm_ascend.fq"),
+        "vllm_ascend.fq": fq_pkg,
         "vllm_ascend.fq.runtime": runtime,
+        "vllm_ascend.fq.api": api,
     })
 
     spec = importlib.util.spec_from_file_location("fq_postload", POSTLOAD)
