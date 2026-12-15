@@ -169,6 +169,10 @@ def pack_fp4(values: torch.Tensor) -> torch.Tensor:
 
 
 def decode_mxfp4_packed(packed: torch.Tensor, scale: torch.Tensor, block: int = 32) -> torch.Tensor:
+    if packed.dtype not in (torch.int8, torch.uint8):
+        raise ValueError(
+            f"packed fp4 host expects an int8/uint8 container, got {packed.dtype}"
+        )
     values = unpack_fp4(packed)
     expanded = scale.repeat_interleave(1, dim=-1)  # placeholder for shape clarity
     scale_f32 = decode_e8m0(scale)
@@ -362,6 +366,10 @@ def decode_identity(weight: torch.Tensor, scale: torch.Tensor | None = None, blo
 # one: blocks*2*block == in. The infer recipe states the same thing for the kernel:
 #   "mxscale: x[..:-1] + [ceil(ceil(EPR/32)/2), 2]", EPR = x[-1] / 2.
 def decode_mxfp4_packed_in(packed: torch.Tensor, scale: torch.Tensor, block: int = 32) -> torch.Tensor:
+    if packed.dtype not in (torch.int8, torch.uint8):
+        raise ValueError(
+            f"packed fp4 host expects an int8/uint8 container, got {packed.dtype}"
+        )
     lead = packed.shape[:-2]
     in_bytes, out_dim = packed.shape[-2], packed.shape[-1]
     in_dim = in_bytes * 2

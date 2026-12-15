@@ -51,24 +51,19 @@ def _axis_for(adapter, prefix: str, extra_exclude: tuple[str, ...] = ()) -> str 
     for pattern in (*adapter.exclude, *extra_exclude):
         if fnmatchcase(prefix, f"*{pattern}*"):
             if probe:
-                from vllm.logger import init_logger
-
-                init_logger(__name__).info(
-                    "[fq] axis probe %s -> None (excluded by %r)", prefix, pattern)
+                print(f"[fq] axis probe {prefix} -> None (excluded by {pattern!r})",
+                      file=__import__("sys").stderr, flush=True)
             return None
     for axis, patterns in adapter.names.items():
         for pattern in patterns:
             if fnmatchcase(prefix, pattern):
                 if probe:
-                    from vllm.logger import init_logger
-
-                    init_logger(__name__).info(
-                        "[fq] axis probe %s -> %s (matched %r)", prefix, axis, pattern)
+                    print(f"[fq] axis probe {prefix} -> {axis} (matched {pattern!r})",
+                          file=__import__("sys").stderr, flush=True)
                 return axis
     if probe:
-        from vllm.logger import init_logger
-
-        init_logger(__name__).info("[fq] axis probe %s -> None (no rule matched)", prefix)
+        print(f"[fq] axis probe {prefix} -> None (no rule matched)",
+              file=__import__("sys").stderr, flush=True)
     return None
 
 
@@ -169,7 +164,16 @@ def inject_model(model: Any, spec: dict[str, Any]) -> int:
     codecs: dict[str, Any] = {}
     touched = 0
     skipped: dict[str, int] = {}
+    probe = os.environ.get("FQ_DEBUG") == "1"
+    if probe:
+        print(f"[fq] loop start: runtime={__file__}", file=__import__("sys").stderr, flush=True)
     for name, module in model.named_modules():
+        if probe and "experts" in name:
+            # Does the walk itself see the MoE module? A zero here means the filter is upstream
+            # of _axis_for. print(stderr) on purpose: logger.info from a worker process never
+            # reaches the serve log, which is how a silent zero stayed unexplained for 3 runs.
+            print(f"[fq] loop sees {name} ({type(module).__name__})",
+                  file=__import__("sys").stderr, flush=True)
         axis = _axis_for(adapter, name, extra_exclude)
         if axis is None:
             continue
@@ -179,6 +183,9 @@ def inject_model(model: Any, spec: dict[str, Any]) -> int:
         # layers stay bf16 while the rest are int8), and one axis-level layout cannot express that
         layout = resolve_injection_layout(spec, adapter, axis, name)
         if layout is None:
+            if probe:
+                print(f"[fq] skip {name}: no layout for axis {axis}",
+                      file=__import__("sys").stderr, flush=True)
             logger.info("[fq] skip %s: no layout for axis %s", name, axis)
             skipped[f"{name} (no layout for {axis})"] = 1
             continue
@@ -189,6 +196,10 @@ def inject_model(model: Any, spec: dict[str, Any]) -> int:
         else:
             # A silent skip is how the expert axis stayed at zero for three runs: the tensors
             # were there, the layout was not, and nothing in the log said so.
+            if probe:
+                print(f"[fq] skip {name}: axis={axis} layout={layout} "
+                      f"(weight/scale not found or already done)",
+                      file=__import__("sys").stderr, flush=True)
             logger.info("[fq] skip %s: axis=%s layout=%s (weight/scale not found or already done)",
                         name, axis, layout)
     from vllm_ascend.fq import act, trace
