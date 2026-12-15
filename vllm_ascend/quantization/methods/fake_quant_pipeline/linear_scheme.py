@@ -403,7 +403,7 @@ class FakeQuantPipelineLinearScheme(AscendLinearScheme):
         return getattr(base, name)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        """Quantize the host-decoded weight ONCE, then re-encode it in place."""
+        """Prepare and inject once, using the selected host lifecycle."""
         spec = self._spec_for(layer)
         if spec is None:
             # No target injection. A host-quantized layer still needs the base layout
@@ -418,6 +418,16 @@ class FakeQuantPipelineLinearScheme(AscendLinearScheme):
             )
         where = f"{self._prefix(layer)}.weight"
         weight_shape = layer.weight.data.shape
+        post_prepare = self.host in INT8_DYNAMIC_HOSTS and os.environ.get("FQ_INT8_POST_PREPARE") == "1"
+        if post_prepare and (
+            self.tp_size != 1 or self.sidecar is not None or spec.stages
+            or spec.act.bits != 16 or (spec.weight.family, spec.weight.bits) != ("int", 4)
+            or not self._prefix(layer).endswith(".mlp.down_proj")
+        ):
+            raise ValueError(
+                f"[fake_quant_pipeline] {where}: experimental post-prepare supports only "
+                "TP1 mlp.down_proj INT4 weight QDQ without stages or sidecar"
+            )
         quantizer = build_axis_quantizer(
             spec,
             "weight",
@@ -425,6 +435,14 @@ class FakeQuantPipelineLinearScheme(AscendLinearScheme):
             stage_params=self._stage_params(layer, spec, weight_shape[-1], where=where),
         )
         check_block_alignment(quantizer.codec, weight_shape[-1], where=where)
+        if post_prepare:
+            from vllm_ascend.fq.proxy import inject_weight
+
+            self.host_profile.prepare_weights_after_loading(layer, self)
+            if not inject_weight(layer, quantizer.codec, "int8_per_channel_rt", self._prefix(layer), "mlp_down"):
+                raise RuntimeError(f"[fake_quant_pipeline] {where}: requested post-prepare injection did not run")
+            setattr(layer, _WEIGHT_APPLIED_ATTR, True)
+            return
         decoded = self.host_profile.decode_weight(layer)
         _fq_dump_layer(layer, where + "#pre", suffix="pre")
         row_parallel_gather = (

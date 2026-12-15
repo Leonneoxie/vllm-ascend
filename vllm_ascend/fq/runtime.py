@@ -45,14 +45,30 @@ _ENV_SPEC = "FQ_SPEC"
 
 def _axis_for(adapter, prefix: str, extra_exclude: tuple[str, ...] = ()) -> str | None:
     from fnmatch import fnmatchcase
+    import os
 
+    probe = os.environ.get("FQ_DEBUG") == "1" and "experts" in prefix
     for pattern in (*adapter.exclude, *extra_exclude):
         if fnmatchcase(prefix, f"*{pattern}*"):
+            if probe:
+                from vllm.logger import init_logger
+
+                init_logger(__name__).info(
+                    "[fq] axis probe %s -> None (excluded by %r)", prefix, pattern)
             return None
     for axis, patterns in adapter.names.items():
         for pattern in patterns:
             if fnmatchcase(prefix, pattern):
+                if probe:
+                    from vllm.logger import init_logger
+
+                    init_logger(__name__).info(
+                        "[fq] axis probe %s -> %s (matched %r)", prefix, axis, pattern)
                 return axis
+    if probe:
+        from vllm.logger import init_logger
+
+        init_logger(__name__).info("[fq] axis probe %s -> None (no rule matched)", prefix)
     return None
 
 
@@ -163,12 +179,18 @@ def inject_model(model: Any, spec: dict[str, Any]) -> int:
         # layers stay bf16 while the rest are int8), and one axis-level layout cannot express that
         layout = resolve_injection_layout(spec, adapter, axis, name)
         if layout is None:
+            logger.info("[fq] skip %s: no layout for axis %s", name, axis)
             skipped[f"{name} (no layout for {axis})"] = 1
             continue
         codec = codecs.get(axis) or _codec_for(spec, axis)
         codecs[axis] = codec
         if inject_weight(module, codec, layout, name, axis):
             touched += 1
+        else:
+            # A silent skip is how the expert axis stayed at zero for three runs: the tensors
+            # were there, the layout was not, and nothing in the log said so.
+            logger.info("[fq] skip %s: axis=%s layout=%s (weight/scale not found or already done)",
+                        name, axis, layout)
     from vllm_ascend.fq import act, trace
 
     trace.install_hooks()

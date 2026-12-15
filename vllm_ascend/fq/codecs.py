@@ -207,6 +207,39 @@ def encode_int8_per_channel(x: torch.Tensor, block: int = 1) -> tuple[torch.Tens
     return encode_int8_fresh(x)
 
 
+def decode_int8_per_channel_rt(weight: torch.Tensor, scale: torch.Tensor,
+                               block: int = 1) -> torch.Tensor:
+    """Post-prepare (runtime) int8 layout: ``weight`` is ``[in, out]``, ``scale`` is ``[out]``.
+
+    Identical algebra to :func:`decode_int8_per_channel`, but the broadcast axis is the last one
+    because the host has already transposed the weight and flattened the scale.
+    """
+    if weight.ndim != 2 or weight.dtype != torch.int8:
+        raise ValueError("runtime per-channel weight must be a 2-D INT8 tensor")
+    if scale.shape != (weight.shape[1],) or not scale.is_floating_point():
+        raise ValueError("runtime per-channel scale must be a flat floating tensor of length out")
+    if not torch.isfinite(scale).all() or not (scale > 0).all():
+        raise ValueError("runtime per-channel scale must be finite and positive")
+    return weight.float() * scale.float()
+
+
+def encode_int8_per_channel_rt(x: torch.Tensor,
+                               block: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
+    """Re-encode an ``[in, out]`` weight; returns int8 codes and a flat ``[out]`` scale.
+
+    Reuses the tested per-output-channel grid by transposing into the checkpoint orientation.
+    """
+    codes, scale = encode_int8_fresh(x.t().contiguous())
+    return codes.t().contiguous(), scale.reshape(-1)
+
+
+def encode_int8_runtime_on_grid(x: torch.Tensor, host_scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Encode runtime [in, out] on the symmetric host grid (kernel applies no offset)."""
+    scale = host_scale.float().reshape(-1, 1)
+    codes, new_scale = encode_int8_on_grid(x.t().contiguous(), scale, torch.zeros_like(scale))
+    return codes.t().contiguous(), new_scale.flatten()
+
+
 # -- the two int8 re-encode modes ---------------------------------------------
 # Injecting into a quantized host means: decode with the host's own scale, QDQ to the target
 # format, then hand the result back in the host's format. "Hand back" has two legitimate
@@ -321,6 +354,52 @@ def decode_identity(weight: torch.Tensor, scale: torch.Tensor | None = None, blo
     return weight
 
 
+# -- MXFP4 packed, grouped along the *input* axis (runtime MoE layout) -------
+# Runtime reality on vllm-ascend (V4.1, measured 2026-12-15):
+#   weight (..., in // 2, out) uint8      # two E2M1 per byte, packed along `in`
+#   scale  (..., in // (2 * block), out, 2) e8m0
+# `in` here is the *unpacked* value dim, so the scale formula is exactly the mxfp8_in
+# one: blocks*2*block == in. The infer recipe states the same thing for the kernel:
+#   "mxscale: x[..:-1] + [ceil(ceil(EPR/32)/2), 2]", EPR = x[-1] / 2.
+def decode_mxfp4_packed_in(packed: torch.Tensor, scale: torch.Tensor, block: int = 32) -> torch.Tensor:
+    lead = packed.shape[:-2]
+    in_bytes, out_dim = packed.shape[-2], packed.shape[-1]
+    in_dim = in_bytes * 2
+    if scale.shape[-2:] != (out_dim, 2) or scale.shape[-3] * 2 * block != in_dim:
+        raise ValueError(
+            f"mxfp4_packed_in expects scale (..., {max(in_dim // (2 * block), 1)}, {out_dim}, 2), "
+            f"got {tuple(scale.shape)} for packed {tuple(packed.shape)}"
+        )
+    groups2 = scale.shape[-3]
+    flat = scale.reshape(*lead, groups2, out_dim, 2).permute(*range(len(lead)), -3, -1, -2)
+    flat = flat.reshape(*lead, groups2 * 2, out_dim)
+    expanded = decode_e8m0(flat).to(torch.bfloat16).repeat_interleave(block, dim=-2)
+    values = unpack_fp4(packed.transpose(-1, -2)).transpose(-1, -2)   # (..., in, out)
+    return values * expanded
+
+
+def encode_mxfp4_packed_in(x: torch.Tensor, block: int = 32) -> tuple[torch.Tensor, torch.Tensor]:
+    lead = x.shape[:-2]
+    in_dim, out_dim = x.shape[-2], x.shape[-1]
+    if in_dim % (2 * block) != 0:
+        raise ValueError(f"input dim {in_dim} is not a multiple of {2 * block}")
+    groups = in_dim // block
+    blocked = x.float().reshape(*lead, groups, block, out_dim)
+    amax = blocked.abs().amax(dim=-2).clamp_min(2.0 ** -127)
+    exps = _shared_exponent(amax, 2)
+    scale_f32 = _pow2(exps, x)
+    q = (blocked / scale_f32.unsqueeze(-2)).clamp(-MXFP4_MAX, MXFP4_MAX)
+    q = q.reshape(*lead, in_dim, out_dim)
+    packed = pack_fp4(q.transpose(-1, -2)).transpose(-1, -2).contiguous()
+    scale_packed = (
+        encode_e8m0(scale_f32)
+        .reshape(*lead, groups // 2, 2, out_dim)
+        .permute(*range(len(lead)), -3, -1, -2)
+        .contiguous()
+    )
+    return packed, scale_packed
+
+
 def encode_identity(x: torch.Tensor, block: int = 0) -> tuple[torch.Tensor, None]:
     """bf16 host: write the QDQ result straight back, no scale to re-encode."""
     return x, None
@@ -420,6 +499,13 @@ LAYOUTS: dict[str, tuple[Any, Any, tuple[str, ...], tuple[str, ...], int]] = {
         ("w2_weight_scale",),
         32,
     ),
+    "mxfp4_packed_in": (
+        decode_mxfp4_packed_in,
+        encode_mxfp4_packed_in,
+        ("w13_weight", "w2_weight"),
+        ("w13_weight_scale", "w2_weight_scale"),
+        32,
+    ),
     "int8_per_channel_asym": (
         decode_int8_asym,
         encode_int8_asym,
@@ -439,6 +525,13 @@ LAYOUTS: dict[str, tuple[Any, Any, tuple[str, ...], tuple[str, ...], int]] = {
     "int8_per_channel": (
         decode_int8_per_channel,
         encode_int8_per_channel,
+        ("weight", "w13_weight", "w2_weight"),
+        ("weight_scale", "w13_weight_scale", "w2_weight_scale", "scale"),
+        1,
+    ),
+    "int8_per_channel_rt": (
+        decode_int8_per_channel_rt,
+        encode_int8_per_channel_rt,
         ("weight", "w13_weight", "w2_weight"),
         ("weight_scale", "w13_weight_scale", "w2_weight_scale", "scale"),
         1,
@@ -500,6 +593,8 @@ FORMATS: dict[str, Format] = {
     "bf16_w2": Format("bf16_w2", "identity", 16),
     "int8_per_channel": Format("int8_per_channel", "int", 8, scale_dtype="fp32",
                                granularity="channel", block=1),
+    "int8_per_channel_rt": Format("int8_per_channel_rt", "int", 8, scale_dtype="fp32",
+                                  granularity="channel", block=1),
     "int8_per_channel_asym": Format("int8_per_channel_asym", "int", 8, scale_dtype="fp32",
                                     granularity="channel", block=1, symmetric=False,
                                     zero_point=True),
@@ -514,6 +609,8 @@ FORMATS: dict[str, Format] = {
     "mxfp4_packed": Format("mxfp4_packed", "fp", 4, exp=2, man=1, scale_dtype="e8m0",
                            granularity="group", block=32, packed=True),
     "mxfp4_packed_w2": Format("mxfp4_packed_w2", "fp", 4, exp=2, man=1, scale_dtype="e8m0",
+                              granularity="group", block=32, packed=True),
+    "mxfp4_packed_in": Format("mxfp4_packed_in", "fp", 4, exp=2, man=1, scale_dtype="e8m0",
                               granularity="group", block=32, packed=True),
 }
 

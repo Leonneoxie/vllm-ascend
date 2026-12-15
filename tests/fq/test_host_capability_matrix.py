@@ -38,6 +38,7 @@ HOST = (ROOT / "vllm_ascend" / "fq" / "host.py").read_text(encoding="utf-8")
 MATRIX: dict[str, tuple[str | None, str | None]] = {
     "bf16":            ("bf16",              "IdentityHostProfile"),
     "int8 per-channel": ("int8_per_channel",  "Int8DynamicHostProfile"),
+    "int8 per-channel (post-prepare)": ("int8_per_channel_rt", "Int8DynamicHostProfile"),
     "int8 per-group":  ("int8_per_group",     "Int8GroupHostProfile"),
     "int8 compressed-tensors": ("int8_per_channel_asym", "CompressedTensorsHostProfile"),
     "int4":            (None,                 "IntHostProfile"),
@@ -45,6 +46,7 @@ MATRIX: dict[str, tuple[str | None, str | None]] = {
     "mxfp8":           ("mxfp8",              None),
     "mxfp8 (input-grouped)": ("mxfp8_in",     None),
     "mxfp4 packed":    ("mxfp4_packed",       None),
+    "mxfp4 packed (input-grouped)": ("mxfp4_packed_in", None),
 }
 
 

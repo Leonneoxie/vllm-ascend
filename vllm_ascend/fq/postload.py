@@ -7,10 +7,8 @@ format's error, encode back into the *same* host format. The host's quantization
 (declaration, `process_weights_after_loading`, kernels) is never replaced or re-ordered — that
 is why this lives at the end of loading instead of inside a quantization method.
 
-Both access modes share this entry point:
-
-* invasive: one line at the end of ``load_weights`` that calls :func:`carry`;
-* non-invasive: a vLLM general plugin wraps ``load_weights`` and calls the same function.
+The version-specific worker adapter calls :func:`carry` after native ``load_model`` returns.
+Wrapping the checkpoint reader alone does not guarantee that native preparation has finished.
 
 The spec comes from ``FQ_SPEC`` (a JSON file) and is validated by ``fq.config``.
 """
@@ -18,6 +16,8 @@ from __future__ import annotations
 
 import functools
 import os
+
+import torch
 
 from vllm.logger import init_logger
 
@@ -29,6 +29,28 @@ _DONE_ATTR = "_fq_postload_done"
 
 def carry(model: object, spec: dict) -> int:
     """Apply the spec to an already-loaded model in place. Returns modules touched."""
+    if os.environ.get("FQ_DEBUG") == "1":
+        # Which tensors do the fused-MoE modules actually expose once the host has prepared them?
+        # A vendor MoE may replace ``w13_weight`` with a per-expert list, and then the carrier
+        # finds nothing to read - silently. A diagnostic must never take a served model down.
+        import sys
+
+        try:
+            seen = 0
+            for name, module in model.named_modules():  # type: ignore[attr-defined]
+                if "experts" not in name or "shared" in name:
+                    continue
+                attrs = [(n, tuple(t.shape), str(t.dtype)) for n, t in module.named_parameters(recurse=False)]
+                attrs += [(f"{n} (buf)", tuple(t.shape), str(t.dtype))
+                          for n, t in module.named_buffers(recurse=False)]
+                print(f"[fq] expert probe {name} ({type(module).__name__}): {attrs[:6]}",
+                      file=sys.stderr, flush=True)
+                seen += 1
+                if seen >= 3:
+                    break
+        except Exception:  # noqa: BLE001 - diagnostics never break a served model
+            print("[fq] expert probe failed", file=sys.stderr, flush=True)
+
     from vllm_ascend.fq.runtime import inject_model
 
     touched = inject_model(model, spec)
@@ -39,8 +61,8 @@ def carry(model: object, spec: dict) -> int:
 def wrap_load_weights(cls: type, spec: dict) -> bool:
     """Make ``cls.load_weights`` run :func:`carry` once, after the original returns.
 
-    The wrapper is deliberately tiny and order-preserving: the host performs its own load and
-    preparation, and only then do we rewrite the resulting tensors in place.
+    Use only when this model's ``load_weights`` also completes native preparation.
+    The R2 carrier instead uses :func:`install_for_worker`, which wraps the full load.
     """
     if getattr(cls, _INSTALLED_ATTR, False):
         return False
@@ -65,37 +87,55 @@ def wrap_load_weights(cls: type, spec: dict) -> bool:
     return True
 
 
-_REGISTRY_HOOK_ATTR = "_fq_registry_hooked"
+_WORKER_HOOK_ATTR = "_fq_carrier_armed"
 
 
-def install(spec: dict) -> int:
-    """Hook the model registry so the resolved class gets the carrier.
+def install_for_worker(worker_cls: type, spec: dict) -> bool:
+    """Wrap ``worker_cls.load_model`` so the carrier runs right after the model is built.
 
-    vLLM exposes ``ModelRegistry.resolve_model_cls(arch)``; wrapping that call is enough and it
-    avoids importing every model implementation up front (386 registrations on this version).
+    This is the only seam that is both correct and safe:
+
+    * it runs in the process that loads the model (EngineCore child), not in the CLI parent;
+    * by the time it is reached, vLLM is fully imported (no circular imports);
+    * the host has finished its own load and preparation, so we only rewrite data afterwards.
+
+    Nothing about the host quantization is replaced or re-ordered.
     """
-    from vllm.model_executor.models.registry import ModelRegistry
-
-    if getattr(ModelRegistry, _REGISTRY_HOOK_ATTR, False):
-        return 0
-    original = ModelRegistry.resolve_model_cls
+    if getattr(worker_cls, _WORKER_HOOK_ATTR, False):
+        return False
+    original = getattr(worker_cls, "load_model", None)
+    if original is None:
+        logger.warning("[fq] %s has no load_model; carrier not armed", worker_cls.__name__)
+        return False
 
     @functools.wraps(original)
-    def patched(arch, *args, **kwargs):
-        cls = original(arch, *args, **kwargs)
-        target = cls[0] if isinstance(cls, tuple) else cls
-        if isinstance(target, type):
-            wrap_load_weights(target, spec)
-        return cls
+    def patched(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        model = None
+        runner = getattr(self, "model_runner", None)
+        if runner is not None:
+            getter = getattr(runner, "get_model", None)
+            model = getter() if callable(getter) else getattr(runner, "model", None)
+        if model is None:
+            raise RuntimeError("[fq] worker returned without a model for the requested carrier")
+        if not getattr(model, _DONE_ATTR, False):
+            if carry(model, spec) == 0:
+                raise RuntimeError("[fq] requested carrier rewrote zero modules")
+            setattr(model, _DONE_ATTR, True)
+        return result
 
-    setattr(ModelRegistry, "resolve_model_cls", patched)
-    setattr(ModelRegistry, _REGISTRY_HOOK_ATTR, True)
-    logger.info("[fq] carrier armed: the resolved model class is wrapped on first use")
-    return 1
+    setattr(worker_cls, "load_model", patched)
+    setattr(worker_cls, _WORKER_HOOK_ATTR, True)
+    logger.info("[fq] carrier armed on %s.load_model", worker_cls.__name__)
+    return True
 
 
-def install_from_env() -> bool:
-    """Install when ``FQ_SPEC`` points at a readable spec file."""
+def install_from_env(worker_cls: type | None = None) -> bool:
+    """Load the spec and (when a worker class is given) arm the carrier on it.
+
+    Called from worker.py at import time with the worker class, or standalone to validate a
+    spec. With no worker class it only validates the spec and returns whether it is usable.
+    """
     path = os.environ.get("FQ_SPEC")
     if not path:
         return False
@@ -103,7 +143,9 @@ def install_from_env() -> bool:
 
     spec = fq_config.load(path)
     if not spec:
-        logger.warning("[fq] FQ_SPEC=%s is empty; carrier not installed", path)
+        logger.warning("[fq] FQ_SPEC=%s is empty; carrier not armed", path)
         return False
-    install(spec)
-    return True
+    if worker_cls is None:
+        logger.info("[fq] spec %s is valid; arming is left to the worker import", path)
+        return True
+    return install_for_worker(worker_cls, spec)

@@ -80,6 +80,47 @@ def test_the_error_names_the_fix_instead_of_just_refusing():
     assert "fq/codecs.py" in str(exc.value)
 
 
+def test_runtime_injection_uses_logical_input_axis_and_updates_native_scale(monkeypatch):
+    class Target:
+        def fake_quant(self, value):
+            assert value.shape == (2, 3)
+            assert value.dtype == torch.float32
+            # Widen channel 0; retain the existing grid on channel 1.
+            return value * torch.tensor([[2.0], [0.5]])
+
+    layer = _Layer()
+    codes = torch.tensor([[127, -120], [10, 40], [-6, 18]], dtype=torch.int8)
+    scale = torch.tensor([0.125, 0.25], dtype=torch.bfloat16)
+    layer.weight = torch.nn.Parameter(codes.clone(), requires_grad=False)
+    layer.weight_scale = torch.nn.Parameter(scale.clone(), requires_grad=False)
+    layer.weight_scale_fp32 = scale.float().clone()
+    monkeypatch.delenv("FQ_MAX_MODULES", raising=False)
+    monkeypatch.delenv("FQ_SHAPES_ONLY", raising=False)
+    monkeypatch.setattr(proxy, "_FQ_INJECTED_COUNT", 0)
+    original_weight = layer.weight
+    assert proxy.inject_weight(layer, Target(), "int8_per_channel_rt", "layers.0")
+    assert layer.weight is original_weight and layer.weight.dtype == torch.int8
+    assert torch.equal(layer.weight, torch.tensor([[127, -60], [10, 20], [-6, 9]], dtype=torch.int8))
+    assert torch.equal(layer.weight_scale, torch.tensor([0.25, 0.25], dtype=torch.bfloat16))
+    assert torch.equal(layer.weight_scale_fp32, layer.weight_scale.float())
+    assert not proxy.inject_weight(layer, Target(), "int8_per_channel_rt", "layers.0")
+
+
+def test_runtime_injection_rejects_invalid_target_before_write():
+    class InvalidTarget:
+        def fake_quant(self, value):
+            return torch.full_like(value, float("nan"))
+
+    layer = _Layer()
+    layer.weight_scale = torch.nn.Parameter(torch.ones(4), requires_grad=False)
+    before = layer.weight.detach().clone(), layer.weight_scale.detach().clone()
+    with pytest.raises(ValueError, match="invalid runtime target"):
+        proxy.inject_weight(layer, InvalidTarget(), "int8_per_channel_rt", "layers.0")
+    assert torch.equal(layer.weight, before[0])
+    assert torch.equal(layer.weight_scale, before[1])
+    assert not getattr(layer, "_fq_injected", False)
+
+
 def test_only_the_asym_layout_models_an_offset():
     """The guard fires exactly for layouts that cannot represent the offset themselves."""
     for name in codecs.LAYOUTS:

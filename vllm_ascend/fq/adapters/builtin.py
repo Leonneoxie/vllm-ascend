@@ -39,7 +39,8 @@ DEEPSEEK_V4_1 = ModelAdapter(
         "attn_q": "mxfp8_in",
         "attn_kv": "mxfp8_in",
         "attn_o": "mxfp8_in",
-        "moe_experts": "mxfp4_packed",
+        # runtime MoE experts: packed fp4 with a 4-D e8m0 scale (measured 2026-12-15)
+        "moe_experts": "mxfp4_packed_in",
         "moe_shared": "mxfp8_in",
     },
     exclude=("indexer", "engram", "compressor", "mtp", "embed_tokens", "lm_head", "visual"),

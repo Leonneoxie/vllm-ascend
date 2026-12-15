@@ -34,17 +34,16 @@ KNOWN_AXES = (
     "embed",
 )
 
-#: checkpoint layouts the codec layer knows how to decode (and re-encode).
-KNOWN_LAYOUTS = (
-    "fp8_block32",     # DeepSeek-V4 linear: F8_E4M3 + 32x32 ue8m0 tiles
-    "mxfp8",           # OCP MX: F8_E4M3 + 1x32 shared exponent, grouped on the output axis
-    "mxfp8_in",        # OCP MX grouped on the *input* axis: weight (in, out), scale (in//64, out, 2)
-                       #   — what vllm-ascend actually hands the proxy on V4.1
-    "mxfp4_packed",    # DeepSeek-V4 experts: two E2M1 per byte + 1x32 e8m0
-    "int8_per_channel",
-    "int4_packed",
-    "bf16",
-)
+#: Layouts an adapter may name. Derived from the codec registry on purpose: a second
+#: hand-maintained list is how ``mxfp4_packed_in`` shipped registered-but-unusable.
+def _known_layouts() -> tuple[str, ...]:
+    from vllm_ascend.fq.codecs import LAYOUTS
+
+    return tuple(sorted(LAYOUTS))
+
+
+KNOWN_LAYOUTS = _known_layouts()
+
 
 CACHE_HOOKS = ("mla-two-slot", "gqa-kv", "csa2-packed", "modelslim-c8", "null")
 #: kept for backwards compatibility with earlier descriptors

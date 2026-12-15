@@ -88,7 +88,7 @@ from vllm_ascend.fq.host import encode_int8_channel_weights        # 底座
 FQ_SPEC=spec.json FQ_TRACE=trace.json PYTHONPATH=<workspace> vllm serve <model>
 ```
 
-`postload.install_for_worker` 把 `carry()` 挂在 `worker.load_model` 之后——该进程里 vLLM 已完整 import、宿主的量化声明与 `process_weights_after_loading` 已跑完，carrier 只重写结果张量（decode → 目标 QDQ → encode 回同一宿主格式），不替换、不重排宿主实现。非侵入接法（general plugin 包装 `load_weights`）与侵入接法（宿主源码一行 `postload.carry(self, spec)`）共享同一入口。
+`postload.install_for_worker` 把 `carry()` 挂在 `worker.load_model` 之后——该进程里 vLLM 已完整 import、宿主的量化声明与 `process_weights_after_loading` 已跑完，carrier 只重写结果张量（decode → 目标 QDQ → encode 回同一宿主格式），不替换、不重排宿主实现。当前由版本改点显式启用 worker 适配器；普通 `load_weights` 返回不保证宿主准备结束。未提供或恢复 general plugin 入口。
 
 历史的 runtime monkeypatch 安装族（`install_from_env` / 就绪门 / 被动安装 / 延后线程）已删除：carrier 接缝的时序天然正确，不再需要那套防护。
 
@@ -128,7 +128,7 @@ from vllm_ascend.fq.segments import segment_rows, needs_per_segment_qdq
 | 宿主存储格式 | 内联 / carrier 族（layout 名） | 注册 scheme 族（HostProfile） | 备注 |
 |---|---|---|---|
 | bf16 | `bf16` | `IdentityHostProfile` | 两边等价 |
-| int8 逐通道 | `int8_per_channel` | `Int8DynamicHostProfile` | **解码同源，重编码不同**：内联/carrier 族用 `encode_int8_fresh`（新对称网格），scheme 族用 `encode_int8_on_grid`（复用标定网格、offset 感知） |
+| int8 逐通道 | `int8_per_channel`（旧 fresh 网格）；`int8_per_channel_rt`（动态 W8A8 Linear prepare 后，on-grid） | `Int8DynamicHostProfile` | 运行时布局为 `[in,out]` + `[out]` scale；carrier 与 scheme 复用 on-grid 编码数学，当前执行窗口不同，不视为已对拍 |
 | int8 逐组 | `int8_per_group` | `Int8GroupHostProfile` | |
 | int8 compressed-tensors | `int8_per_channel_asym` | `CompressedTensorsHostProfile` | |
 | int4 | ✗ **无 layout** | `IntHostProfile` | 只有 overlay 能解 int4 权重 |

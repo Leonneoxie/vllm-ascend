@@ -33,6 +33,29 @@ sys.modules["fq_codecs_modes"] = codecs
 _spec.loader.exec_module(codecs)
 
 
+def test_runtime_layout_decodes_columns_into_fp32():
+    codes = torch.tensor([[127, -128], [9, 31], [-5, 111]], dtype=torch.int8)
+    scale = torch.tensor([0.013, 0.007], dtype=torch.bfloat16)
+    decoded = codecs.decode_int8_per_channel_rt(codes, scale)
+    assert decoded.dtype == torch.float32
+    torch.testing.assert_close(decoded, codes.float() * scale.float(), rtol=0, atol=0)
+    with pytest.raises(ValueError, match="flat floating"):
+        codecs.decode_int8_per_channel_rt(codes, scale[:, None])
+    with pytest.raises(ValueError, match="positive"):
+        codecs.decode_int8_per_channel_rt(codes, torch.zeros_like(scale))
+
+
+def test_runtime_on_grid_preserves_codes_and_scale_without_target_error():
+    codes = torch.tensor([[127, -128], [9, 31], [-5, 111]], dtype=torch.int8)
+    scale = torch.tensor([0.013, 0.007], dtype=torch.bfloat16)
+    decoded = codecs.decode_int8_per_channel_rt(codes, scale)
+    written_codes, written_scale = codecs.encode_int8_runtime_on_grid(decoded, scale)
+    assert written_codes.dtype == torch.int8 and torch.equal(written_codes, codes)
+    assert written_scale.shape == scale.shape and torch.equal(written_scale, scale.float())
+    _, fresh_scale = codecs.encode_int8_per_channel_rt(decoded)
+    assert not torch.equal(fresh_scale, written_scale)
+
+
 def test_fresh_mode_derives_a_symmetric_grid():
     # amax 3.0 -> scale 3/127; the extreme value must land on +/-127, never -128
     x = torch.tensor([[1.0, -3.0, 2.0, 0.5]], dtype=torch.bfloat16)

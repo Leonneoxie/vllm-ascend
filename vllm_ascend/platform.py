@@ -26,28 +26,6 @@ from uuid import uuid4
 import torch
 import vllm.envs as envs_vllm
 from vllm.logger import logger
-
-
-def _fq_arm_carrier() -> None:
-    """Arm the fake-quant carrier when ``FQ_SPEC`` is set.
-
-    Runs per process: the platform plugin is imported both in the API server and in EngineCore,
-    and the model is loaded in the engine child, so installing in the CLI process alone is
-    useless. A failure here must never break serving.
-    """
-    import os
-
-    if not os.environ.get("FQ_SPEC"):
-        return
-    try:
-        from vllm_ascend.fq import postload
-
-        postload.install_from_env()
-    except Exception:  # noqa: BLE001 - diagnostic path only
-        logger.exception("[fq] carrier activation failed; serving continues without it")
-
-
-_fq_arm_carrier()
 from vllm.platforms import Platform, PlatformEnum
 
 # todo: please remove it when solve cuda hard code in vllm

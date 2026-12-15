@@ -29,7 +29,7 @@ SCHEMA = "fq-config/1"
 ALLOWED_KEYS = frozenset({
     "schema", "version", "notes",
     "model_type", "adapter", "layouts", "module_layouts", "targets", "module_targets",
-    "scopes", "exclude", "loader_hook", "moe_layout", "moe_boundary", "fused", "fused_basis", "scope", "only_axes",
+    "scopes", "exclude", "runtime_layouts", "loader_hook", "moe_layout", "moe_boundary", "fused", "fused_basis", "scope", "only_axes",
     "act", "route",
 })
 
@@ -41,7 +41,7 @@ LEGACY_ENV: dict[str, str] = {
     "FQ_MODEL_TYPE": "model_type",
 }
 
-_DICT_KEYS = ("layouts", "module_layouts", "targets", "module_targets", "scopes", "fused")
+_DICT_KEYS = ("layouts", "module_layouts", "runtime_layouts", "targets", "module_targets", "scopes", "fused")
 _LIST_KEYS = ("exclude", "only_axes")
 
 

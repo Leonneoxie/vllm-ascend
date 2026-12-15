@@ -148,7 +148,10 @@ def _cpu(tensor: torch.Tensor | None) -> torch.Tensor | None:
         return _to_nd(tensor).to("cpu")
 
 
-def _write_back(module: torch.nn.Module, name: str | None, old: torch.Tensor, new_cpu: torch.Tensor) -> None:
+def _write_back(
+    module: torch.nn.Module, name: str | None, old: torch.Tensor, new_cpu: torch.Tensor,
+    *, strict_format: bool = False,
+) -> None:
     """Write a re-encoded tensor back, replacing the parameter when in-place is rejected.
 
     Ascend 950 keeps FP4 expert weights in an internal format where ``copy_`` raises
@@ -170,8 +173,11 @@ def _write_back(module: torch.nn.Module, name: str | None, old: torch.Tensor, ne
             want = int(torch_npu.get_npu_format(old))
             if want != 0:  # the source lives in an internal format (e.g. FRACTAL_NZ)
                 value = torch_npu.npu_format_cast(value.contiguous(), want)
-        except Exception:  # noqa: BLE001 - ND is a valid fallback for most kernels
-            pass
+            if strict_format and int(torch_npu.get_npu_format(value)) != want:
+                raise RuntimeError("fake-quant write-back did not preserve NPU format")
+        except Exception:  # noqa: BLE001 - legacy layouts allow an ND fallback
+            if strict_format:
+                raise
     try:
         old.data.copy_(value)
         return
@@ -434,16 +440,42 @@ def inject_weight(
             _mark(f"skip-shape {prefix} {detail}")
             _skip_file(prefix, detail)
             return False
-        target = codec.fake_quant(decoded)
-        encoded = lay.encode(target, lay.block_size)
+        if lay.name == "int8_per_channel_rt":
+            from .codecs import encode_int8_runtime_on_grid
+
+            # Target weight codecs group the logical input dimension (last axis).
+            logical = decoded.t().contiguous()
+            target = codec.fake_quant(logical)
+            if target.shape != logical.shape or not torch.isfinite(target).all():
+                raise ValueError(f"[fq] {prefix}: invalid runtime target QDQ result")
+            target = target.t().contiguous()
+            encoded = encode_int8_runtime_on_grid(target, _cpu(scale))
+        else:
+            target = codec.fake_quant(decoded)
+            encoded = lay.encode(target, lay.block_size)
         requant, new_scale = encoded[0], encoded[1]
         new_offset = encoded[2] if len(encoded) > 2 else None
         if requant.shape != weight.shape:
             raise RuntimeError(
                 f"[fq] {prefix}: re-encoded shape {tuple(requant.shape)} != {tuple(weight.shape)}"
             )
-        _write_back(module, wname, weight, requant)
-        _write_back(module, sname, scale, new_scale.reshape(scale.shape))
+        scale_value = new_scale.reshape(scale.shape).to(scale.dtype)
+        scale_fp32 = None
+        if lay.name == "int8_per_channel_rt":
+            if not torch.isfinite(scale_value).all() or not (scale_value > 0).all():
+                raise ValueError(f"[fq] {prefix}: runtime scale is not representable in {scale.dtype}")
+            scale_fp32 = getattr(module, "weight_scale_fp32", None)
+            if scale_fp32 is not None and (
+                not isinstance(scale_fp32, torch.Tensor)
+                or scale_fp32.shape != scale.shape
+                or scale_fp32.dtype != torch.float32
+            ):
+                raise ValueError(f"[fq] {prefix}: malformed native FP32 scale mirror")
+        strict_format = lay.name == "int8_per_channel_rt"
+        _write_back(module, wname, weight, requant, strict_format=strict_format)
+        _write_back(module, sname, scale, scale_value, strict_format=strict_format)
+        if scale_fp32 is not None:
+            _write_back(module, None, scale_fp32, scale_value.float(), strict_format=True)
         if offset is not None and new_offset is not None:
             _write_back(module, None, offset, new_offset.reshape(offset.shape))
 

@@ -98,6 +98,50 @@ def test_a_broken_carrier_does_not_break_serving():
     assert FakeModel().load_weights() == "weights", "the host path must survive a carrier failure"
 
 
-def test_install_skips_a_broken_optional_model():
+def test_worker_arm_runs_after_load_model():
+    module, calls, order, FakeModel = _load()
+
+    class Runner:
+        def __init__(self):
+            self.model = types.SimpleNamespace()
+
+        def get_model(self):
+            order.append("get_model")
+            return self.model
+
+    class Worker:
+        def __init__(self):
+            self.model_runner = Runner()
+
+        def load_model(self):
+            order.append("host-load")
+
+    assert module.install_for_worker(Worker, {"tag": "w1"}) is True
+    worker = Worker()
+    worker.load_model()
+    assert order == ["host-load", "get_model"], "the host load must run first, unchanged"
+    worker.load_model()
+    assert calls.count("inject:w1") == 1
+    worker.model_runner.model = types.SimpleNamespace()
+    worker.load_model()
+    assert calls.count("inject:w1") == 2
+    assert module.install_for_worker(Worker, {"tag": "w1"}) is False, "arming twice is a no-op"
+
+
+def test_requested_worker_injection_cannot_succeed_with_zero_hits(monkeypatch):
+    import pytest
+
     module, _, _, _ = _load()
-    assert module.install({"tag": "t2"}) >= 1
+    model = types.SimpleNamespace()
+    monkeypatch.setattr(module, "carry", lambda *_: 0)
+
+    class Worker:
+        model_runner = types.SimpleNamespace(model=model)
+
+        def load_model(self):
+            pass
+
+    assert module.install_for_worker(Worker, {"tag": "empty"})
+    with pytest.raises(RuntimeError, match="rewrote zero modules"):
+        Worker().load_model()
+    assert not getattr(model, "_fq_postload_done", False)
