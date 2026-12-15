@@ -51,9 +51,12 @@ def carry(model: object, spec: dict) -> int:
         except Exception:  # noqa: BLE001 - diagnostics never break a served model
             print("[fq] expert probe failed", file=sys.stderr, flush=True)
 
-    from vllm_ascend.fq.runtime import inject_model
+    # Go through the frozen API surface: api.py is the single contract a carrier
+    # or an invasive patch may call (see its module docstring); bypassing it
+    # here would make the contract a lie.
+    from vllm_ascend.fq import api
 
-    touched = inject_model(model, spec)
+    touched = api.inject_weights(model, spec)
     logger.info("[fq] carrier: %d module(s) rewritten in place (host quant unchanged)", touched)
     return touched
 
