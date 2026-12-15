@@ -57,8 +57,10 @@ def wrap_forward(module: Any, spec: dict[str, Any], axis: str, *, prefix: str) -
 
 
 def inject_cache(bundle: Any, spec: dict[str, Any], point: str, *, prefix: str) -> None:
-    """Cache axis (stage 3): QDQ the tensors written to a cache slot."""
+    """Cache axis: QDQ the tensors written to a cache slot. Declared, deliberately unimplemented."""
     raise NotImplementedError(
-        f"cache point {point!r} is not implemented yet; see "
-        "references/cache-quantization.md for the storage-vs-injection split"
+        f"cache point {point!r} is not implemented yet: the kv_cache structural hook "
+        "has math (quantization/methods/fake_quant_pipeline/structural_hooks.py) but no "
+        "backend wiring; see WIRED_STRUCTURAL_HOOKS in fq/pipeline.py. Storage low-precision "
+        "and error injection are separate concerns (agent repo: references/points.md 4)."
     )
