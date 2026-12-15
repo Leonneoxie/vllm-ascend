@@ -150,6 +150,25 @@ def resolve_injection_layout(spec: dict[str, Any], adapter: Any, axis: str,
             or (spec.get("layouts") or {}).get(axis))
 
 
+def _inject_descend(module, codec: Any, layout: Any, name: str, axis: str) -> bool:
+    """Inject into a container module's children when the tensors live one level down.
+
+    A fused-MoE runner holds no tensors itself: ``...mlp.experts`` is the runner and
+    ``...mlp.experts.routed_experts`` owns ``w13_weight`` / ``w13_weight_scale``. The axis pattern
+    matches both names, but ``_pick`` only looks at the module it is handed, so the parent used to
+    be skipped and the child never reached. Descend exactly one level - deeper nesting is not
+    something the adapters describe, and silently walking further would inject through containers
+    nobody declared.
+    """
+    hit = False
+    for child_name, child in module.named_children():
+        if not any(True for _ in child.parameters(recurse=False)):
+            continue
+        if inject_weight(child, codec, layout, f"{name}.{child_name}", axis):
+            hit = True
+    return hit
+
+
 def inject_model(model: Any, spec: dict[str, Any]) -> int:
     """Walk the built model and inject per declared axis. Returns modules touched."""
     from vllm_ascend.fq.adapters import resolve_adapter
@@ -192,6 +211,8 @@ def inject_model(model: Any, spec: dict[str, Any]) -> int:
         codec = codecs.get(axis) or _codec_for(spec, axis)
         codecs[axis] = codec
         if inject_weight(module, codec, layout, name, axis):
+            touched += 1
+        elif _inject_descend(module, codec, layout, name, axis):
             touched += 1
         else:
             # A silent skip is how the expert axis stayed at zero for three runs: the tensors
