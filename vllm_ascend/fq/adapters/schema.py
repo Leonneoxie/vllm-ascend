@@ -37,7 +37,7 @@ KNOWN_AXES = (
 #: Layouts an adapter may name. Derived from the codec registry on purpose: a second
 #: hand-maintained list is how ``mxfp4_packed_in`` shipped registered-but-unusable.
 def _known_layouts() -> tuple[str, ...]:
-    from vllm_ascend.fq.codecs import LAYOUTS
+    from ..codecs import LAYOUTS
 
     return tuple(sorted(LAYOUTS))
 
