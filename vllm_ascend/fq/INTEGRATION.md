@@ -26,7 +26,7 @@
 |---|---|---|---|
 | **L1 数学** | 目标格式 QDQ（`dtypes/`）、量化前变换（`algorithms/`）、宿主布局 encode/decode（`codecs.py`） | **一份** | 只有这里能定义数值语义 |
 | **L2 公共约定** | 层计划（`spec.py`/`pipeline.py`）、checkpoint 描述（`description.py`）、模型适配（`adapters/`）、运行文档校验（`config.py`）、宿主能力矩阵（§4） | **一份** | 只有这里能定义「名字是什么意思」 |
-| **L3 注入方式** | overlay scheme / plugin / runtime hook —— 决定「代码怎么进去、在哪个窗口调用」 | 每种一份，**都很薄** | 可按需增删，不得自带 L1/L2 |
+| **L3 注入方式** | 注册 scheme / 宿主内联（共享 post-load carrier 接缝）—— 决定「代码怎么进去、在哪个窗口调用」 | 每种一份，**都很薄** | 可按需增删，不得自带 L1/L2 |
 
 **规则**：
 
@@ -80,15 +80,17 @@ from vllm_ascend.fq.host import encode_int8_channel_weights        # 底座
 
 **这两个文件加起来应该只有几百行。** 一旦它们开始出现 codec / 算法实现，就是抄了底座——停下来改成 import。
 
-### 2.3 运行期 hook
+### 2.3 post-load carrier（不注册量化方法时）
 
-不想注册量化方法时，用环境变量让 hook 自己接上去：
+不想接管 `--quantization` 派发时，用 carrier 在**宿主加载与准备完成之后**只改数据：
 
 ```bash
 FQ_SPEC=spec.json FQ_TRACE=trace.json PYTHONPATH=<workspace> vllm serve <model>
 ```
 
-`runtime.install_from_env()` 会等到 vLLM 的 import 链走完再装（`_host_ready` + 被动安装 + 延后线程），不会在启动窗口里抢跑。
+`postload.install_for_worker` 把 `carry()` 挂在 `worker.load_model` 之后——该进程里 vLLM 已完整 import、宿主的量化声明与 `process_weights_after_loading` 已跑完，carrier 只重写结果张量（decode → 目标 QDQ → encode 回同一宿主格式），不替换、不重排宿主实现。非侵入接法（general plugin 包装 `load_weights`）与侵入接法（宿主源码一行 `postload.carry(self, spec)`）共享同一入口。
+
+历史的 runtime monkeypatch 安装族（`install_from_env` / 就绪门 / 被动安装 / 延后线程）已删除：carrier 接缝的时序天然正确，不再需要那套防护。
 
 ---
 
@@ -123,10 +125,10 @@ from vllm_ascend.fq.segments import segment_rows, needs_per_segment_qdq
 两族注入方式**覆盖的宿主格式不同**，重叠部分的语义也不完全相同。跨路线对比之前必须先查这张表，
 否则「两边一致」可能只是两边都没做。
 
-| 宿主存储格式 | hook / plugin 族（layout 名） | overlay 族（HostProfile） | 备注 |
+| 宿主存储格式 | 内联 / carrier 族（layout 名） | 注册 scheme 族（HostProfile） | 备注 |
 |---|---|---|---|
 | bf16 | `bf16` | `IdentityHostProfile` | 两边等价 |
-| int8 逐通道 | `int8_per_channel` | `Int8DynamicHostProfile` | **解码同源，重编码不同**：hook 族用 `encode_int8_fresh`（新对称网格），overlay 用 `encode_int8_on_grid`（复用标定网格、offset 感知） |
+| int8 逐通道 | `int8_per_channel` | `Int8DynamicHostProfile` | **解码同源，重编码不同**：内联/carrier 族用 `encode_int8_fresh`（新对称网格），scheme 族用 `encode_int8_on_grid`（复用标定网格、offset 感知） |
 | int8 逐组 | `int8_per_group` | `Int8GroupHostProfile` | |
 | int8 compressed-tensors | `int8_per_channel_asym` | `CompressedTensorsHostProfile` | |
 | int4 | ✗ **无 layout** | `IntHostProfile` | 只有 overlay 能解 int4 权重 |
@@ -137,9 +139,9 @@ from vllm_ascend.fq.segments import segment_rows, needs_per_segment_qdq
 
 **读法**：
 
-* 两族都能做的（bf16 / int8 / fp8 block）→ 可以跨路线对拍，但 int8 要注意重编码网格不同；
-* 只有 hook 族能做的（MX 系列权重轴）→ overlay 上跑不出权重注入，不要拿 overlay 的「无变化」当对照；
-* 只有 overlay 能做的（int4、结构点 KV cache / 吸收权重）→ hook 族无法覆盖。
+* 两族都能做的（bf16 / int8 / fp8 block）→ 可以跨接入方式对拍，但 int8 要注意重编码网格不同（bf16 上两族逐位一致，见 agent 仓 tests/test_cross_executor_grid.py）；
+* 只有内联/carrier 族能做的（MX 系列权重轴）→ scheme 上跑不出权重注入，不要拿 scheme 的「无变化」当对照；
+* 只有 scheme 能做的（int4、结构点 KV cache / 吸收权重）→ 内联/carrier 族无法覆盖。
 
 矩阵不是散文：`tests/fq/test_host_capability_matrix.py` 逐格对着 `codecs.LAYOUTS` 与 `host.py`
 校验，写错名字或漏登记新 layout 都会红。

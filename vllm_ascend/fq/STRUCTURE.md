@@ -33,7 +33,8 @@ vllm-ascend/
 | `adapters/` | 模型适配描述：轴名、布局、hook 点 | 底座 |
 | `config.py` | `fq-config/1` 运行文档校验（未知键 / 不支持 target 在动权重前失败） | 底座 |
 | `trace.py` | 注入 trace + 统一 marker 通道（`FQ_MARK`） | 接线 |
-| `runtime.py` | 运行期 hook 内核：`install_hook` / 被动安装 / 就绪门 / 延后线程 | 接线 · C |
+| `runtime.py` | 模型级注入：`inject_model` 遍历 + spec 解析助手 + 布局双坐标裁决（`resolve_injection_layout`） | 接线 |
+| `postload.py` | post-load carrier 接缝：`carry` / `wrap_load_weights` / `install_for_worker`——宿主准备完成后只改数据 | 接线 |
 | `api.py` | 进程内 API：`inject_weights` / `wrap_forward` / `spec_from_env` | 接线 |
 | `compat.py` | vllm/vllm-ascend 版本兼容层（`resolve_hook` / `probe_module`） | 接线 |
 | `tools/` | 命令行工具：`precheck_keys` `probe_model` `verify` `dry_run` `shape_oracle` `counterfactual` `make_overlay_ckpt` `selftest` `qdq_timing_selftest` | 工具 |
@@ -46,8 +47,8 @@ vllm-ascend/
 | 改法 | 代码在哪 | 说明 |
 |---|---|---|
 | 非侵入 · 继承/覆写 | 需在 `vllm_ascend/quantization/{configs,methods}/` 下新增薄文件 | 见 agent 仓 `overlay/` 示例 |
-| 非侵入 · 运行期 hook | `vllm_ascend/fq/runtime.py`（`FQ_SPEC`） | 本仓已带 |
-| 侵入 · 直接改点位 | 直接改宿主文件 | 见 `INTEGRATION.md` §3 |
+| 非侵入 · post-load carrier | `vllm_ascend/fq/postload.py`（general plugin 包装 `load_weights`，`FQ_SPEC`） | 本仓已带 |
+| 侵入 · 直接改点位 | 宿主 `load_weights` 末尾一行 `postload.carry` 或点位内联 `fq.api` 调用，diff 归档 | 见 `INTEGRATION.md` §3 |
 
 ## 5. 测试
 
