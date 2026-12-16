@@ -160,6 +160,8 @@ def _inject_descend(module, codec: Any, layout: Any, name: str, axis: str) -> bo
     something the adapters describe, and silently walking further would inject through containers
     nobody declared.
     """
+    from vllm_ascend.fq.proxy import inject_weight
+
     hit = False
     for child_name, child in module.named_children():
         if not any(True for _ in child.parameters(recurse=False)):
