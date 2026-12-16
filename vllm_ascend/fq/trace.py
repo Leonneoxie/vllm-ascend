@@ -50,7 +50,8 @@ def record(prefix: str, axis: str | None, layout: str, codec: str, numel: int,
         "numel": int(numel),
         "grid": grid,
     }
-    _emit_mark("fq_weight_hit" if str(axis) != "activation" else "fq_act_hit", prefix)
+    is_act = prefix.endswith("#act") or layout == "act"
+    _emit_mark("fq_act_hit" if is_act else "fq_weight_hit", prefix)
     if trace_path() is not None:
         # flush early and often: a watcher must be able to tell "slow" from "stuck" while the load
         # is still running, and a 400-record cut-off made large models look frozen
