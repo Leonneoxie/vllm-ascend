@@ -39,6 +39,8 @@ from typing import Any
 
 import torch
 
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_experts_input
 from vllm_ascend.quantization.methods.base import QuantType
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import (
     AscendW8A8DynamicFusedMoEMethod,
@@ -50,6 +52,7 @@ from .moe_scheme import (
     _GEMM_FC2,
     FakeQuantPipelineMoEScheme,
 )
+from .linear_scheme import _fq_mark
 
 __all__ = ["FakeQuantPipelineMoEInsertScheme", "INT8_QMAX"]
 
@@ -160,6 +163,7 @@ class FakeQuantPipelineMoEInsertScheme(FakeQuantPipelineMoEScheme):
             scale.data[expert] = new_scale.to(scale_dtype).reshape(scale.data[expert].shape)
             if offset is not None:
                 offset.data[expert].zero_()
+        _fq_mark("fq_weight_hit", where)
 
     # ------------------------------------------------------------------
     # activation: the two insertion points, then the host int8 path
@@ -175,13 +179,47 @@ class FakeQuantPipelineMoEInsertScheme(FakeQuantPipelineMoEScheme):
     ) -> torch.Tensor:
         if self._spec_for(layer) is not None:
             x = self._act_qdq(layer, x, _GEMM_FC1)
-        return self.base.apply(layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input)
+        # Dispatch through this scheme, not ``self.base``: the native apply passes
+        # ``quant_method=self`` (the native instance) to ``apply_moe_mlp``, which would
+        # bypass our ``apply_act_quant`` override and silently drop the GMM2-input QDQ.
+        lora_context = getattr(layer, "_ascend_moe_lora_context", None)
+        activation = getattr(layer, "activation", "silu")
+        moe_comm_method = _EXTRA_CTX.moe_comm_method
+        return moe_comm_method.fused_experts(
+            fused_experts_input=build_fused_experts_input(
+                hidden_states=x,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                layer=layer,
+                quant_type=self.quant_type,
+                dynamic_eplb=getattr(self.base, "use_expert_weight_list", False),
+                expert_map=layer.ascend_expert_map,
+                global_redundant_expert_num=layer.global_redundant_expert_num,
+                mc2_mask=layer.ascend_mc2_mask,
+                apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                pertoken_scale=layer.ascend_pertoken_scale,
+                activation=activation,
+                lora_context=lora_context,
+            ),
+            quant_method=self,
+        )
+
+    def apply_gmm1(self, mlp_compute_input):
+        """Keep the native W8A8 int8 GMM1 (target QDQ already ran on the input)."""
+        return self.base.apply_gmm1(mlp_compute_input)
 
     def apply_act_quant(self, mlp_compute_input, hidden_states: torch.Tensor):
         layer = mlp_compute_input.layer
         if layer is not None and self._spec_for(layer) is not None:
             hidden_states = self._act_qdq(layer, hidden_states, _GEMM_FC2)
         return self.base.apply_act_quant(mlp_compute_input, hidden_states)
+
+    def apply_gmm2(self, mlp_compute_input, hidden_states, act_out_scale):
+        """Keep the native W8A8 int8 GMM2 (target QDQ already ran on its input)."""
+        return self.base.apply_gmm2(mlp_compute_input, hidden_states, act_out_scale)
+
+    def get_mlp_weights(self, layer: torch.nn.Module):
+        return self.base.get_mlp_weights(layer)
 
     def apply_gmm1_act_quant(self, mlp_compute_input):
         raise RuntimeError(
@@ -207,4 +245,6 @@ class FakeQuantPipelineMoEInsertScheme(FakeQuantPipelineMoEScheme):
                 gemm=gemm,
             )
             cache[gemm] = quantizer
-        return quantizer(hidden_states, is_weight=False)
+        quantized = quantizer(hidden_states, is_weight=False)
+        _fq_mark("fq_act_hit", f"{self._prefix(layer)}.{gemm}.act")
+        return quantized
