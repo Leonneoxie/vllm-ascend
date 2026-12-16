@@ -330,6 +330,15 @@ def inject_weight(
             offset = candidate.data
             break
     if weight is None:
+        if os.environ.get("FQ_DEBUG") == "1":
+            import sys
+
+            print(
+                f"[fq] pick failed {prefix}: layout={lay.name} "
+                f"want_w={lay.weight_params} want_s={lay.scale_params} "
+                f"have={[n for n, _ in module.named_parameters(recurse=False)]}",
+                file=sys.stderr, flush=True,
+            )
         _mark(f"noweight {prefix}")
         return False
     if os.environ.get("FQ_LOG_SHAPES") == "1":
