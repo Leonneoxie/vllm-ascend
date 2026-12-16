@@ -29,9 +29,20 @@ MXFP4_LUT = torch.tensor(
 
 # -- e8m0 -------------------------------------------------------------------
 def decode_e8m0(scale: torch.Tensor) -> torch.Tensor:
-    """``F8_E8M0`` bytes (or an fp32 copy) -> float32 powers of two."""
+    """``F8_E8M0`` bytes (or an fp32 copy) -> float32 powers of two.
+
+    A ``float8_e8m0`` tensor is bit-identical to its uint8 form, but the view between them is not
+    supported on every device (Ascend raises ``ERR00007 PTA feature not supported`` for exactly
+    this cast). The exponent is integer arithmetic, so the non-integer dtypes (e8m0 here, fp8
+    hosts elsewhere) are reinterpreted on the host instead of on the device.
+    """
     if scale.dtype == torch.float32:
         return scale
+    if scale.dtype not in (torch.uint8, torch.int8):
+        raw = scale.detach().cpu().view(torch.uint8).to(torch.int32)
+        decoded_cpu = torch.pow(2.0, raw.to(torch.float32) - 127.0)
+        decoded_cpu = torch.where(raw == 0xFF, torch.full_like(decoded_cpu, float("nan")), decoded_cpu)
+        return decoded_cpu.to(scale.device)
     raw = scale.view(torch.uint8).to(torch.int32)
     decoded = torch.pow(2.0, raw.to(torch.float32) - 127.0)
     return torch.where(raw == 0xFF, torch.full_like(decoded, float("nan")), decoded)
@@ -42,7 +53,11 @@ def encode_e8m0(scale_f32: torch.Tensor) -> torch.Tensor:
     safe = torch.where(torch.isnan(scale_f32), torch.zeros_like(scale_f32), scale_f32)
     exps = torch.floor(torch.log2(safe.clamp_min(2.0 ** -127)))
     raw = (exps + 127.0).clamp(0.0, 254.0).to(torch.uint8)
-    return raw.view(torch.float8_e8m0fnu)
+    if not hasattr(torch, "float8_e8m0fnu"):
+        return raw
+    # Build the e8m0 view on the host: the device cannot cast uint8 -> e8m0 in place.
+    device = raw.device
+    return raw.detach().cpu().view(torch.float8_e8m0fnu).to(device)
 
 
 def _pow2(exps: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
