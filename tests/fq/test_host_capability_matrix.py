@@ -4,10 +4,14 @@ Why this file exists: the two injection families do not cover the same hosts, an
 overlap they do not always mean the same thing. Assuming equivalence is how a cross-route
 comparison quietly stops comparing anything.
 
-* the runtime-hook / plugin family names hosts by **layout** (``codecs.LAYOUTS``) and decodes
+* the carrier / host-inline family names hosts by **layout** (``codecs.LAYOUTS``) and decodes
   them itself;
 * the overlay family names hosts by **strategy** (a ``HostProfile``), and for formats it does
   not own it delegates to the vendor scheme - whose weight axis then refuses loudly.
+
+The int8 re-encode grid is declared data, not a layout-name side effect (work-34 M2/M3):
+both families must consume the declaration, and the int8-specific encoders must stay
+walled off from layouts that have no grid.
 
 The matrix below is the contract. Every cell is asserted against the real code so the table
 cannot rot into folklore.
@@ -91,13 +95,28 @@ def test_the_delegating_profile_is_the_documented_reason_mx_is_hook_only():
     assert "class DelegatingHostProfile" in HOST
 
 
-def test_overlapping_hosts_share_one_decoder_but_not_one_encoder():
-    """Where both families decode int8, the encode step is deliberately different.
+def test_overlapping_hosts_share_one_decoder_and_a_declared_encoder():
+    """Where both families decode int8, the encode grid is declared data (work-34 M2/M3).
 
-    ``int8 per-channel`` is the overlap: one decoder, two encoders (fresh grid vs. calibrated
-    grid). test_host_int8_modes.py pins each; this asserts the matrix says so, so a reader of
-    the contract is not told the routes are interchangeable.
+    ``int8 per-channel`` is the overlap: one decoder, and one encoder *family* selected by the
+    grid declaration - fresh (new symmetric grid) or on_grid (host calibration grid).
+    Undeclared defaults stay historical (ckpt=fresh, rt=on_grid, scheme=on_grid); under the
+    same explicit declaration both families land on the same function, bit for bit (pinned
+    by test_grid_wiring.py and test_grid_scheme_side.py).
     """
     assert MATRIX["int8 per-channel"] == ("int8_per_channel", "Int8DynamicHostProfile")
     assert hasattr(codecs, "encode_int8_fresh")
     assert hasattr(codecs, "encode_int8_on_grid")
+    assert hasattr(codecs, "encode_int8_runtime_on_grid")
+
+
+def test_grid_declaration_is_wired_and_walled_on_both_families():
+    """M2/M3 wiring, asserted against source: the carrier consumes grids via
+    ``grid_effective`` behind a layout whitelist; the scheme consumes the ``hosts`` grid via
+    the profile's ``_grid``; the whitelist keeps int8-specific math off other layouts."""
+    proxy_src = (ROOT / "vllm_ascend" / "fq" / "proxy.py").read_text(encoding="utf-8")
+    runtime_src = (ROOT / "vllm_ascend" / "fq" / "runtime.py").read_text(encoding="utf-8")
+    assert "_GRID_LAYOUTS" in proxy_src and "grid_effective" in proxy_src
+    assert "int8_per_channel_rt" in proxy_src
+    assert "def resolve_grid" in runtime_src
+    assert "self._grid" in HOST and "encode_int8_fresh" in HOST

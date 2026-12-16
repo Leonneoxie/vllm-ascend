@@ -140,7 +140,7 @@ def test_rt_fresh_cross_switch(fq):
 # ---- 5. fail-fast -------------------------------------------------------------
 def test_bf16_layout_rejects_a_grid_declaration(fq):
     m = SimpleNamespace(weight=torch.nn.Parameter(torch.randn(4, 8, dtype=torch.bfloat16), requires_grad=False))
-    with pytest.raises(ValueError, match="no host scale to re-encode against"):
+    with pytest.raises(ValueError, match="no int8 re-encode grid"):
         fq.proxy.inject_weight(m, _QuarterCodec(), "bf16", "l0.down", grid="on_grid")
 
 
@@ -164,6 +164,17 @@ def test_unknown_grid_value_is_refused(fq):
     m = _int8_ckpt_module()
     with pytest.raises(ValueError, match="grid must be"):
         fq.proxy.inject_weight(m, _QuarterCodec(), "int8_per_channel", "l0.down", grid="hybrid")
+
+
+def test_grid_on_a_non_int8_layout_is_refused(fq):
+    # the grid encoders are int8-specific; declaring one for e.g. fp8_block32 would
+    # silently misapply int8 math - refuse instead (M3 closure of an M2 edge).
+    m = SimpleNamespace(
+        weight=torch.nn.Parameter(torch.randn(4, 8).to(torch.float8_e4m3fn), requires_grad=False),
+        weight_scale=torch.nn.Parameter(torch.rand(1, dtype=torch.float32), requires_grad=False),
+    )
+    with pytest.raises(ValueError, match="no int8 re-encode grid"):
+        fq.proxy.inject_weight(m, _QuarterCodec(), "fp8_block32", "l0.down", grid="on_grid")
 
 
 # ---- 6. trace records the effective grid --------------------------------------

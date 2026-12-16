@@ -125,21 +125,21 @@ from vllm_ascend.fq.segments import segment_rows, needs_per_segment_qdq
 两族注入方式**覆盖的宿主格式不同**，重叠部分的语义也不完全相同。跨路线对比之前必须先查这张表，
 否则「两边一致」可能只是两边都没做。
 
-| 宿主存储格式 | 内联 / carrier 族（layout 名） | 注册 scheme 族（HostProfile） | 备注 |
-|---|---|---|---|
-| bf16 | `bf16` | `IdentityHostProfile` | 两边等价 |
-| int8 逐通道 | `int8_per_channel`（旧 fresh 网格）；`int8_per_channel_rt`（动态 W8A8 Linear prepare 后，on-grid） | `Int8DynamicHostProfile` | 运行时布局为 `[in,out]` + `[out]` scale；carrier 与 scheme 复用 on-grid 编码数学，当前执行窗口不同，不视为已对拍 |
-| int8 逐组 | `int8_per_group` | `Int8GroupHostProfile` | |
-| int8 compressed-tensors | `int8_per_channel_asym` | `CompressedTensorsHostProfile` | |
-| int4 | ✗ **无 layout** | `IntHostProfile` | 只有 overlay 能解 int4 权重 |
-| fp8 block | `fp8_block32` | `FP8BlockHostProfile` | |
-| mxfp8 | `mxfp8` | ✗ **委派给厂商 scheme** | overlay 的 `DelegatingHostProfile` 对权重轴**显式拒绝**（`does not decode weights yet`），只支持激活轴 |
-| mxfp8（按输入分组） | `mxfp8_in` | ✗ 同上 | |
-| mxfp4 packed | `mxfp4_packed` | ✗ 同上 | |
+| 宿主存储格式 | 内联 / carrier 族（layout 名） | 注册 scheme 族（HostProfile） | int8 重编码 grid（缺省 → 声明） | 备注 |
+|---|---|---|---|---|
+| bf16 | `bf16` | `IdentityHostProfile` | —（无重编码；声明 grid 会被拒绝） | 两边等价 |
+| int8 逐通道 | `int8_per_channel`（checkpoint 形）；`int8_per_channel_rt`（动态 W8A8 Linear prepare 后，`[in,out]` + `[out]` scale） | `Int8DynamicHostProfile` | 缺省：ckpt 形 fresh / rt 形 on_grid / scheme on_grid；**显式 `grid` 声明可双向切换**（两族共用同一 encode 函数族，同声明逐位一致，`test_grid_wiring` / `test_grid_scheme_side` 钉住） | 声明位置：carrier 侧 FQ_SPEC `grids`/`module_grids`；scheme 侧 `hosts` 条目 `grid` 键 |
+| int8 逐组 | `int8_per_group` | `Int8GroupHostProfile` | 未接线（显式声明拒绝） | |
+| int8 compressed-tensors | `int8_per_channel_asym` | `CompressedTensorsHostProfile` | on_grid（offset 感知）；fresh + 非零 offset 拒绝 | |
+| int4 | ✗ **无 layout** | `IntHostProfile` | 未接线 | 只有 overlay 能解 int4 权重 |
+| fp8 block | `fp8_block32` | `FP8BlockHostProfile` | —（非 int8 重编码；声明拒绝） | |
+| mxfp8 | `mxfp8` | ✗ **委派给厂商 scheme** | — | overlay 的 `DelegatingHostProfile` 对权重轴**显式拒绝**（`does not decode weights yet`），只支持激活轴 |
+| mxfp8（按输入分组） | `mxfp8_in` | ✗ 同上 | — | |
+| mxfp4 packed | `mxfp4_packed` | ✗ 同上 | — | |
 
 **读法**：
 
-* 两族都能做的（bf16 / int8 / fp8 block）→ 可以跨接入方式对拍，但 int8 要注意重编码网格不同（bf16 上两族逐位一致，见 agent 仓 tests/test_cross_executor_grid.py）；
+* 两族都能做的（bf16 / int8 逐通道）→ 可以跨接入方式对拍：bf16 逐位一致；int8 逐通道自 grid 声明接线（work-34 M2）后，**同一显式 grid 声明下两族逐位一致**；未声明时各自保持历史缺省（ckpt=fresh / rt=on_grid / scheme=on_grid），跨对比必须先核对 record 的 `grid_semantics`；
 * 只有内联/carrier 族能做的（MX 系列权重轴）→ scheme 上跑不出权重注入，不要拿 scheme 的「无变化」当对照；
 * 只有 scheme 能做的（int4、结构点 KV cache / 吸收权重）→ 内联/carrier 族无法覆盖。
 
