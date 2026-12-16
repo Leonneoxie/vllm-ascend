@@ -53,8 +53,13 @@ never is.
 
 ## Invariants worth asserting in CI
 
-- route A/B (plugin) and route C (runtime hook) produce **bit-identical logprobs** for the same
-  target (measured < 1e-9 on Qwen3-8B);
+- the two live entry points agree numerically: the post-load carrier and the registered scheme
+  (post-prepare) land on **bit-identical tensors** for the same target under the same explicit
+  ``grid`` declaration (shared encoder functions; pinned by ``test_grid_wiring`` /
+  ``test_grid_scheme_side``, and on rc2 hardware by the entry-by-entry matching traces of
+  ``qwen36-27b-rc2-carrier-int4`` vs ``…-scheme-post-prepare-int4``). The historical
+  plugin/runtime-hook routes were retired (D19); their bit-identity claim (< 1e-9 on Qwen3-8B)
+  lives in the decision log, not here;
 - `trace.weights == layers × axes` for the spec's axes, and activation points appear only after
   the first forward;
 - asymmetric int8 (`weight_offset ≠ 0`) uses `int8_per_channel_asym`; the symmetric layout must
