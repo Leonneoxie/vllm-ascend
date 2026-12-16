@@ -292,8 +292,6 @@ def inject_weight(
     fused weight with a single codec.
     """
     if getattr(module, "_fq_injected", False):
-        if __import__("os").environ.get("FQ_DEBUG") == "1":
-            print(f"[fq] bail {prefix}: already-injected", file=__import__("sys").stderr, flush=True)
         return False
     if segments.declares_segments(layout):
         try:
@@ -301,8 +299,6 @@ def inject_weight(
         except ValueError as exc:
             _mark(f"segment-plan-failed {prefix}: {exc}")
             logger.warning("[fq] %s: fused segments unusable (%s); leaving it native", prefix, exc)
-            if __import__("os").environ.get("FQ_DEBUG") == "1":
-                print(f"[fq] bail {prefix}: segment-plan-failed", file=__import__("sys").stderr, flush=True)
             return False
         shared = segments.single_layout(planned)
         if shared is None:
@@ -313,8 +309,6 @@ def inject_weight(
         layout = shared
     global _FQ_INJECTED_COUNT
     if _limit_reached():
-        if __import__("os").environ.get("FQ_DEBUG") == "1":
-            print(f"[fq] bail {prefix}: limit-reached", file=__import__("sys").stderr, flush=True)
         return False
     if getattr(codec, "is_identity", False):
         # Counterfactual runs must not touch the tensors: a decode->encode round trip
@@ -346,8 +340,6 @@ def inject_weight(
                 file=sys.stderr, flush=True,
             )
         _mark(f"noweight {prefix}")
-        if __import__("os").environ.get("FQ_DEBUG") == "1":
-            print(f"[fq] bail {prefix}: identity-codec(handled-as-success)", file=__import__("sys").stderr, flush=True)
         return False
     if os.environ.get("FQ_LOG_SHAPES") == "1":
         logger.info(
@@ -383,8 +375,6 @@ def inject_weight(
             weight.dtype,
             None if scale is None else tuple(scale.shape),
         )
-        if __import__("os").environ.get("FQ_DEBUG") == "1":
-            print(f"[fq] bail {prefix}: offset-guard-returned", file=__import__("sys").stderr, flush=True)
         return False
     if not lay.scale_params:  # bf16 host: QDQ the weight, no scale to re-encode
         # Load-time injection on a large model is dominated by device<->host copies.
@@ -438,8 +428,6 @@ def inject_weight(
         )
         return True
     if scale is None:
-        if __import__("os").environ.get("FQ_DEBUG") == "1":
-            print(f"[fq] bail {prefix}: after-pick-refused", file=__import__("sys").stderr, flush=True)
         return False
     import time as _time
 
@@ -460,8 +448,6 @@ def inject_weight(
             )
             _mark(f"skip-shape {prefix} {detail}")
             _skip_file(prefix, detail)
-            if __import__("os").environ.get("FQ_DEBUG") == "1":
-                print(f"[fq] bail {prefix}: segment-part-refused", file=__import__("sys").stderr, flush=True)
             return False
         if lay.name == "int8_per_channel_rt":
             from .codecs import encode_int8_runtime_on_grid
