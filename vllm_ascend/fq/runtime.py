@@ -131,7 +131,7 @@ def _codec_for(spec: dict[str, Any], axis: str, kind: str = "weight",
     target = {**target, "family": family, "bits": bits}
     kwargs = {key: value for key, value in target.items() if key not in ("family", "bits", "act")}
     return DTYPE_REGISTRY.get(str(target.get("family", "hifp")))(
-        bits=int(target.get("bits", 4)), **kwargs
+        bits=int(target.get("bits", 4)), is_act=(kind == "act"), **kwargs
     )
 
 
