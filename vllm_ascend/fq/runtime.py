@@ -220,8 +220,11 @@ def inject_model(model: Any, spec: dict[str, Any]) -> int:
             # A silent skip is how the expert axis stayed at zero for three runs: the tensors
             # were there, the layout was not, and nothing in the log said so.
             if probe:
-                print(f"[fq] skip {name}: axis={axis} layout={layout} "
-                      f"(weight/scale not found or already done)",
+                reason = ("already injected" if getattr(module, "_fq_injected", False)
+                          else "no weight/scale matched")
+                params = [n for n, _ in module.named_parameters(recurse=False)][:4]
+                print(f"[fq] skip {name}: axis={axis} layout={layout} reason={reason} "
+                      f"own_params={params}",
                       file=__import__("sys").stderr, flush=True)
             logger.info("[fq] skip %s: axis=%s layout=%s (weight/scale not found or already done)",
                         name, axis, layout)
