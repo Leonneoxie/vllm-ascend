@@ -106,6 +106,10 @@ def _pre_spec(spec: dict):
         return None
     out = dict(spec)
     out["layouts"] = pre
+    # ``resolve_injection_layout`` prefers runtime_layouts > adapter.layouts > spec.layouts
+    # (the adapter describes the post-load form). At this seam the tensors are still in the
+    # checkpoint form, so pin runtime_layouts to the checkpoint layout for these axes.
+    out["runtime_layouts"] = dict(pre)
     out["only_axes"] = sorted(pre)
     module_layouts = spec.get("module_layouts")
     if isinstance(module_layouts, dict):

@@ -84,6 +84,9 @@ def test_pre_spec_keeps_only_checkpoint_axes_and_sets_only_axes(postload):
     pre = postload._pre_spec(SPEC)
     assert pre is not None
     assert pre["layouts"] == {"moe_experts": "mxfp4_packed"}
+    # must outrank adapter.layouts in resolve_injection_layout, or the seam falls back to the
+    # runtime layout (mxfp4_packed_in) and silently skips every expert module.
+    assert pre["runtime_layouts"] == {"moe_experts": "mxfp4_packed"}
     assert pre["only_axes"] == ["moe_experts"]
     assert "attn_q" not in pre["layouts"]
 
