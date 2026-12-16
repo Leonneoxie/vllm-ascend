@@ -126,15 +126,28 @@ def patch_pre_process(spec: dict) -> bool:
     try:
         import vllm.model_executor.model_loader.base_loader as base_loader
         import vllm.model_executor.model_loader.utils as loader_utils
-    except Exception:  # noqa: BLE001 - seam not present in this vLLM build
+    except Exception as exc:  # noqa: BLE001 - seam not present in this vLLM build
         logger.warning("[fq] pre-process seam unavailable; checkpoint-layout axes cannot be injected")
+        if os.environ.get("FQ_DEBUG") == "1":
+            import sys
+
+            print(f"[fq] pre-process seam unavailable: {exc}", file=sys.stderr, flush=True)
         return False
     original = getattr(loader_utils, "process_weights_after_loading", None)
     if original is None or getattr(original, "_fq_pre_patched", False):
         return False
 
+    if os.environ.get("FQ_DEBUG") == "1":
+        import sys
+
+        print(f"[fq] pre-process seam armed: axes={pre['only_axes']}", file=sys.stderr, flush=True)
+
     @functools.wraps(original)
     def patched(model, *args, **kwargs):
+        if os.environ.get("FQ_DEBUG") == "1":
+            import sys
+
+            print(f"[fq] pre-process seam called: {type(model).__name__}", file=sys.stderr, flush=True)
         try:
             carry(model, pre)
         except Exception:  # noqa: BLE001 - never break a served model on a diagnostic path
