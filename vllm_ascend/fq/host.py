@@ -286,13 +286,13 @@ class Int8StaticHostProfile(Int8DynamicHostProfile):
 
     name = "int8_static"
 
-    def __init__(self, base=None) -> None:
+    def __init__(self, base=None, grid: str | None = None) -> None:
         if base is None:
             # Lazily: the w8a8 package imports the fake_quant_pipeline package.
             from vllm_ascend.quantization.methods.w8a8.w8a8_static import AscendW8A8LinearMethod
 
             base = AscendW8A8LinearMethod()
-        super().__init__(base=base)
+        super().__init__(base=base, grid=grid)
 
     # ------------------------------------------------------------------
     # deq_scale is the authority; weight_scale is derived from it

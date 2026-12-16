@@ -136,3 +136,12 @@ def test_dynamic_host_has_no_offset_by_contract(fq):
 def test_invalid_grid_value_is_refused_at_construction(fq, bad):
     with pytest.raises(ValueError, match="grid must be"):
         _profile(fq, grid=bad)
+
+
+def test_static_profile_accepts_the_grid_kwarg(fq):
+    # regression pin: linear_scheme passes grid to Int8StaticHostProfile too; its own
+    # __init__ must forward it (a TypeError here broke the agent-side dispatch test).
+    profile = fq.host.Int8StaticHostProfile(base=object(), grid="on_grid")
+    assert profile._grid == "on_grid"
+    with pytest.raises(ValueError, match="grid must be"):
+        fq.host.Int8StaticHostProfile(base=object(), grid="hybrid")
