@@ -123,6 +123,9 @@ def _to_nd(tensor: torch.Tensor) -> torch.Tensor:
     """
     import torch_npu  # noqa: PLC0415 - optional dependency, only on Ascend
 
+    # 2 is ACL_FORMAT_ND (vendor code restores ND with npu_format_cast(x, 2)); 0 is NCHW and the
+    # cast rejects it with "ERR01007 acnnn interface not supported" on 950.
+    nd_format = 2
     base = tensor.detach()
     # The aclnn format cast rejects non-contiguous internal-format tensors, so try the
     # contiguous variant first and fall back to the raw one. Build each candidate *inside*
@@ -130,7 +133,7 @@ def _to_nd(tensor: torch.Tensor) -> torch.Tensor:
     # "clone do not support internal format" error, and evaluating it eagerly skipped the cast.
     for make in (base.contiguous, lambda: base):
         try:
-            return torch_npu.npu_format_cast(make(), 0)
+            return torch_npu.npu_format_cast(make(), nd_format)
         except Exception:  # noqa: BLE001 - try the next variant
             continue
     return base
