@@ -125,10 +125,12 @@ def _to_nd(tensor: torch.Tensor) -> torch.Tensor:
 
     base = tensor.detach()
     # The aclnn format cast rejects non-contiguous internal-format tensors, so try the
-    # contiguous variant first and fall back to the raw one.
-    for candidate in (base.contiguous(), base):
+    # contiguous variant first and fall back to the raw one. Build each candidate *inside*
+    # the try: on an internal-format tensor `.contiguous()` itself fails with the very same
+    # "clone do not support internal format" error, and evaluating it eagerly skipped the cast.
+    for make in (base.contiguous, lambda: base):
         try:
-            return torch_npu.npu_format_cast(candidate, 0)
+            return torch_npu.npu_format_cast(make(), 0)
         except Exception:  # noqa: BLE001 - try the next variant
             continue
     return base
