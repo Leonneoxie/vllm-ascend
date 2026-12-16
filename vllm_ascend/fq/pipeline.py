@@ -482,7 +482,14 @@ class Rule:
 #: Host formats a rule may name. ``identity`` means "no host quantisation" (bf16 compute);
 #: ``delegating`` means "the checkpoint's own scheme owns the format" (compute is delegated).
 HOST_FORMAT_KINDS = ("identity", "delegating", "int", "mxfp", "hifp")
-_HOST_RULE_KEYS = ("match", "weight", "act")
+_HOST_RULE_KEYS = ("match", "weight", "act", "grid")
+
+#: The two legal int8 re-encode grids (documented side by side in codecs.py):
+#: ``fresh`` derives a new symmetric grid (amax/127); ``on_grid`` reuses the host
+#: calibration grid (offset-aware, and the only legal value for an asymmetric
+#: checkpoint). Declaration is optional: when absent, each executor keeps its
+#: current implicit default. Unknown values fail at parse time, not at load time.
+_GRID_VALUES = ("fresh", "on_grid")
 _HOST_AXES = ("weight", "act")
 
 
@@ -500,12 +507,14 @@ class HostRule:
     tier: str
     weight: Mapping[str, Any] | None = None
     act: Mapping[str, Any] | None = None
+    grid: str | None = None
 
     def matches(self, prefix: str, layer_type: str | None) -> bool:
         return self.matcher.matches(prefix, layer_type)
 
     def describe(self) -> str:
-        return f"{self.matcher.describe()} weight={dict(self.weight) if self.weight else None} act={dict(self.act) if self.act else None}"
+        return (f"{self.matcher.describe()} weight={dict(self.weight) if self.weight else None} "
+                f"act={dict(self.act) if self.act else None} grid={self.grid}")
 
     @property
     def specificity(self) -> int:
@@ -537,6 +546,12 @@ def _parse_hosts(raw: Any) -> tuple[HostRule, ...]:
         matcher = _parse_matcher(item["match"], f"{where}.match")
         weight = _parse_host_format(item["weight"], f"{where}.weight") if "weight" in item else None
         act = _parse_host_format(item["act"], f"{where}.act") if "act" in item else None
+        grid = item.get("grid")
+        if grid is not None and grid not in _GRID_VALUES:
+            raise ValueError(
+                f"[quant_pipeline] {where} grid must be one of {list(_GRID_VALUES)} "
+                f"(the two int8 re-encode grids); got {grid!r}."
+            )
         if weight is None and act is None:
             raise ValueError(f"[quant_pipeline] {where} must name at least one of weight/act.")
         rules.append(
@@ -545,6 +560,7 @@ def _parse_hosts(raw: Any) -> tuple[HostRule, ...]:
                 tier=matcher.tier,
                 weight=dict(weight) if weight else None,
                 act=dict(act) if act else None,
+                grid=grid,
             )
         )
     return tuple(rules)
