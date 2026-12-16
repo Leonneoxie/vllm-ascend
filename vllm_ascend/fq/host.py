@@ -38,6 +38,7 @@ __all__ = [
     "IdentityHostProfile",
     "IntHostProfile",
     "Int8DynamicHostProfile",
+    "Int8ReplaceHostProfile",
     "Int8StaticHostProfile",
     "CompressedTensorsHostProfile",
     "DelegatingHostProfile",
@@ -251,6 +252,30 @@ class Int8DynamicHostProfile(_DelegatingWeightProfile):
         layer.weight.data = codes.reshape(weight_shape)
         layer.weight_scale.data = scale.to(host_scale.dtype).reshape(host_scale.shape)
 
+
+class Int8ReplaceHostProfile(Int8DynamicHostProfile):
+    """W8A8_DYNAMIC checkpoint, replace semantics: target QDQ is the only quantiser.
+
+    Insert (``host="int8"``) keeps the native INT8 dynamic quantiser and kernel and
+    stacks the target QDQ before them (double quantization).  Replace decodes the
+    stored INT8 weight once, applies the target weight QDQ, keeps that bf16 tensor for
+    compute, and runs the activation target QDQ once before ``F.linear`` - the native
+    INT8 quantiser and matmul are not called.  Declaration/preparation still come from
+    the native W8A8 scheme so the checkpoint loader and parameter layout are unchanged.
+    """
+
+    is_identity = False
+    name = "int8_replace"
+
+    def encode_weight(self, layer: torch.nn.Module, weight: torch.Tensor) -> None:
+        setattr(layer, "_fq_replace_weight", weight.detach().to(torch.bfloat16).contiguous())
+
+    def apply(self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        weight = getattr(layer, "_fq_replace_weight", None)
+        if weight is None:
+            # No target weight was injected for this layer: preserve the native host path.
+            return self.base.apply(layer, x, bias)
+        return F.linear(x, weight.to(x.dtype), bias)
 
 
 class Int8StaticHostProfile(Int8DynamicHostProfile):

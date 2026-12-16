@@ -372,6 +372,12 @@ class FakeQuantPipelineConfig(QuantizationConfig):
             from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 
             host = _check_host_supported(self.host_for(prefix), prefix)
+            if host == "int8_replace":
+                raise NotImplementedError(
+                    f"[fake_quant_pipeline] {prefix}: host='int8_replace' is linear-only in this "
+                    "version; MoE replace needs a bf16 grouped-matmul path (use host='int8' for "
+                    "MoE insert, which keeps the native int8 GMMs)."
+                )
             if host == "compressed-tensors":
                 # Insert semantics on top of the checkpoint's own compressed-tensors MoE
                 # scheme: decode the per-expert INT8 weights -> target QDQ -> re-encode,
