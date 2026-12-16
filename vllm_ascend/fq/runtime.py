@@ -109,6 +109,25 @@ def resolve_target(spec: dict[str, Any], axis: str, module: str | None = None) -
     return targets.get("default") or {"family": "hifp", "bits": 4}
 
 
+def _weight_target(entry: Any) -> dict | None:
+    """The weight part of a resolved target entry, or None for an activation-only entry.
+
+    Two declaration shapes are accepted: the flat weight target
+    ``{"family": ..., "bits": ..., "act": {...}}`` and the nested
+    ``{"weight": {...}, "act": {...}}``.  An entry that carries only an ``act`` target
+    has no weight target and must not fall back to the default weight codec (that
+    silently injected a weight format nobody asked for).
+    """
+    if not isinstance(entry, dict):
+        return None
+    nested = entry.get("weight")
+    if isinstance(nested, dict):
+        return nested
+    if "family" in entry or "bits" in entry:
+        return entry
+    return None
+
+
 def _codec_for(spec: dict[str, Any], axis: str, kind: str = "weight",
                module: str | None = None):
     """Build the target codec for ``axis``; ``kind="act"`` reads the act target."""
@@ -122,6 +141,10 @@ def _codec_for(spec: dict[str, Any], axis: str, kind: str = "weight",
     target = resolve_target(spec, axis, module)
     if kind == "act" and isinstance(target, dict):
         target = target.get("act") or spec.get("act") or target
+    elif isinstance(target, dict):
+        nested = target.get("weight")
+        if isinstance(nested, dict):
+            target = nested
     if not isinstance(target, dict):
         target = {"family": "hifp", "bits": 4}
     # reject an unsupported family/width here, before a load spends a machine window on it
@@ -196,6 +219,7 @@ def inject_model(model: Any, spec: dict[str, Any]) -> int:
     scope = spec.get("scope")
     only_axes = {scope} if isinstance(scope, str) and scope else set(spec.get("only_axes") or ())
     codecs: dict[str, Any] = {}
+    observed_axes: set[str] = set()
     touched = 0
     skipped: dict[str, int] = {}
     probe = os.environ.get("FQ_DEBUG") == "1"
@@ -212,6 +236,12 @@ def inject_model(model: Any, spec: dict[str, Any]) -> int:
         if axis is None:
             continue
         if only_axes and axis not in only_axes:
+            continue
+        observed_axes.add(axis)
+        if _weight_target(resolve_target(spec, axis, name)) is None:
+            # activation-only axis: no weight target was declared, so skip weight injection
+            # (falling back to the default weight codec here would silently inject a weight
+            # format nobody asked for). The axis is still observed for activation wrapping.
             continue
         # a per-module override wins: real checkpoints mix hosts *inside* one axis (dense guard
         # layers stay bf16 while the rest are int8), and one axis-level layout cannot express that
@@ -245,19 +275,21 @@ def inject_model(model: Any, spec: dict[str, Any]) -> int:
     from vllm_ascend.fq import act, trace
 
     trace.install_hooks()
-    act_wrapped = act.wrap_model(model, spec, codecs)
+    act_wrapped = act.wrap_model(model, spec, observed_axes)
     if act_wrapped:
         logger.info("[fq] wrapped %d activation points", act_wrapped)
     stats = trace.dump()
     logger.info(
-        "[fq] injected %d modules (adapter=%s, axes=%s, by_axis=%s, bytes=%d)",
+        "[fq] injected %d weight modules, wrapped %d activation points "
+        "(adapter=%s, axes=%s, by_axis=%s, bytes=%d)",
         touched,
+        act_wrapped,
         adapter.name,
         sorted(adapter.names),
         stats["by_axis"],
         stats["total_numel"],
     )
-    if touched == 0:
+    if touched == 0 and act_wrapped == 0:
         sample = [name for name, _ in list(model.named_modules())[:1] if name] or []
         all_names = [name for name, _ in model.named_modules()]
         names = [name for name in all_names if any(k in name for k in ("expert", "moe", "mlp"))][:12]
@@ -268,5 +300,5 @@ def inject_model(model: Any, spec: dict[str, Any]) -> int:
             names,
             skipped,
         )
-    return touched
+    return touched + act_wrapped
 
