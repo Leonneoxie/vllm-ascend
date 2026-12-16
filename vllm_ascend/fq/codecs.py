@@ -167,20 +167,37 @@ def encode_mxfp8(x: torch.Tensor, block: int = 32) -> tuple[torch.Tensor, torch.
 
 # -- MXFP4 packed (two E2M1 per byte) --------------------------------------
 def unpack_fp4(packed: torch.Tensor) -> torch.Tensor:
-    """int8-packed fp4 (low nibble first) -> float32 values."""
+    """int8-packed fp4 (low nibble first) -> float32 values.
+
+    No strided writes: ``out[..., 0::2] = ...`` is a PTA feature Ascend rejects
+    (``ERR00007``), and it is what kept the expert axis un-injected. The two nibbles are gathered
+    as whole tensors and interleaved by shape instead.
+    """
     raw = packed.view(torch.uint8).to(torch.int32)
-    out = torch.empty((*packed.shape[:-1], packed.shape[-1] * 2), dtype=torch.float32, device=packed.device)
-    out[..., 0::2] = MXFP4_LUT[raw & 0xF]
-    out[..., 1::2] = MXFP4_LUT[(raw >> 4) & 0xF]
-    return out
+    device = packed.device
+    lut = MXFP4_LUT.to(torch.float32)
+    try:
+        lo = lut.to(device)[(raw & 0xF)]
+        hi = lut.to(device)[(raw >> 4) & 0xF]
+        stacked = torch.stack((lo, hi), dim=-1)
+        return stacked.reshape(*packed.shape[:-1], packed.shape[-1] * 2)
+    except Exception:  # noqa: BLE001 - device gather unsupported: do the lookup on the host
+        raw_cpu = raw.detach().cpu()
+        lut_cpu = MXFP4_LUT.to(torch.float32)
+        lo = lut_cpu[(raw_cpu & 0xF)]
+        hi = lut_cpu[(raw_cpu >> 4) & 0xF]
+        out = torch.stack((lo, hi), dim=-1).reshape(*packed.shape[:-1], packed.shape[-1] * 2)
+        return out.to(device)
 
 
 def pack_fp4(values: torch.Tensor) -> torch.Tensor:
     """float32 values -> int8-packed fp4 (low nibble first)."""
     lut = MXFP4_LUT.to(values.device)
     codes = (values.unsqueeze(-1) - lut).abs().argmin(dim=-1).to(torch.uint8)
-    packed = codes[..., 0::2] | (codes[..., 1::2] << 4)
-    return packed.to(torch.uint8).view(torch.int8)
+    # Same reason as unpack_fp4: split by shape, never by strided index.
+    pairs = codes.reshape(*codes.shape[:-1], codes.shape[-1] // 2, 2)
+    packed = (pairs[..., 0] | (pairs[..., 1] << 4)).to(torch.uint8)
+    return packed.view(torch.int8)
 
 
 def decode_mxfp4_packed(packed: torch.Tensor, scale: torch.Tensor, block: int = 32) -> torch.Tensor:
