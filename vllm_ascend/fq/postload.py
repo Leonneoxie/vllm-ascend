@@ -90,6 +90,66 @@ def wrap_load_weights(cls: type, spec: dict) -> bool:
     return True
 
 
+#: Layouts whose tensors exist *before* the host prepares the runtime layout. V4.1 experts are
+#: packed fp4 with a row-style e8m0 scale at checkpoint; the host then concats/transposes/NZ-casts
+#: them into the runtime form. Injecting before that preparation keeps the error in the values
+#: (the host transformation only rearranges bits) and avoids reading FRACTAL_NZ_C0_16 tensors,
+#: which 950 cannot convert back to ND (npu_format_cast faults with an aicpu exception).
+_CHECKPOINT_LAYOUTS = frozenset({"mxfp4_packed"})
+
+
+def _pre_spec(spec: dict):
+    """Spec restricted to checkpoint-layout axes, or None when there are none."""
+    layouts = spec.get("layouts") or {}
+    pre = {axis: layout for axis, layout in layouts.items() if layout in _CHECKPOINT_LAYOUTS}
+    if not pre:
+        return None
+    out = dict(spec)
+    out["layouts"] = pre
+    out["only_axes"] = sorted(pre)
+    module_layouts = spec.get("module_layouts")
+    if isinstance(module_layouts, dict):
+        out["module_layouts"] = {k: v for k, v in module_layouts.items() if v in _CHECKPOINT_LAYOUTS}
+    return out
+
+
+def patch_pre_process(spec: dict) -> bool:
+    """Run checkpoint-layout axes before ``process_weights_after_loading``.
+
+    Wraps the vLLM loader callable (``utils.process_weights_after_loading`` and the copied name in
+    ``base_loader``). Everything else (runtime-layout axes) still goes through the post-load
+    carrier. Returns False when the spec has no checkpoint-layout axis.
+    """
+    pre = _pre_spec(spec)
+    if pre is None:
+        return False
+    try:
+        import vllm.model_executor.model_loader.base_loader as base_loader
+        import vllm.model_executor.model_loader.utils as loader_utils
+    except Exception:  # noqa: BLE001 - seam not present in this vLLM build
+        logger.warning("[fq] pre-process seam unavailable; checkpoint-layout axes cannot be injected")
+        return False
+    original = getattr(loader_utils, "process_weights_after_loading", None)
+    if original is None or getattr(original, "_fq_pre_patched", False):
+        return False
+
+    @functools.wraps(original)
+    def patched(model, *args, **kwargs):
+        try:
+            carry(model, pre)
+        except Exception:  # noqa: BLE001 - never break a served model on a diagnostic path
+            logger.exception("[fq] pre-process carrier failed; host preparation continues")
+        return original(model, *args, **kwargs)
+
+    patched._fq_pre_patched = True
+    loader_utils.process_weights_after_loading = patched
+    if hasattr(base_loader, "process_weights_after_loading"):
+        base_loader.process_weights_after_loading = patched
+    logger.info("[fq] pre-process carrier armed on process_weights_after_loading (axes=%s)",
+                pre["only_axes"])
+    return True
+
+
 _WORKER_HOOK_ATTR = "_fq_carrier_armed"
 
 
@@ -110,6 +170,8 @@ def install_for_worker(worker_cls: type, spec: dict) -> bool:
     if original is None:
         logger.warning("[fq] %s has no load_model; carrier not armed", worker_cls.__name__)
         return False
+
+    patch_pre_process(spec)
 
     @functools.wraps(original)
     def patched(self, *args, **kwargs):
