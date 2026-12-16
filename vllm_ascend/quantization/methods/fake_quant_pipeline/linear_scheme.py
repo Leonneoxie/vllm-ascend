@@ -249,11 +249,18 @@ class FakeQuantPipelineLinearScheme(AscendLinearScheme):
         elif host in INT8_DYNAMIC_HOSTS:
             # "int8" is the family name a `hosts` block can write; the config refines it to
             # one of the two concrete names from the checkpoint before we get here.
-            self.host_profile = Int8DynamicHostProfile()
+            self.host_profile = Int8DynamicHostProfile(
+                grid=self.layer_spec.grid if self.layer_spec is not None else None)
         elif host == "int8_static":
             from vllm_ascend.fq.host import Int8StaticHostProfile
 
-            self.host_profile = Int8StaticHostProfile()
+            if self.layer_spec is not None and self.layer_spec.grid == "fresh":
+                raise ValueError(
+                    "[fake_quant_pipeline] grid='fresh' is not implemented for the "
+                    "int8_static host (its calibration grid is host-owned by contract); "
+                    "declare 'on_grid' or remove the grid declaration")
+            self.host_profile = Int8StaticHostProfile(
+                grid=self.layer_spec.grid if self.layer_spec is not None else None)
         elif host == "delegating":
             from vllm_ascend.fq.host import DelegatingHostProfile
 

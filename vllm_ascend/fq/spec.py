@@ -28,6 +28,10 @@ class LayerSpec:
     stages: tuple[str, ...] = ()   # algorithm stack, order-sensitive
     params: dict = field(default_factory=dict)
     baseline: str = "bf16"         # provenance / comparison baseline only
+    # int8 re-encode grid declared in a `hosts` entry (work-34 M2): "fresh" | "on_grid".
+    # None = the executor's implicit default (scheme side = on_grid). Resolution lives in
+    # PipelineConfig.resolve, which copies the best-matching hosts rule's grid in here.
+    grid: str | None = None
 
     def describe(self) -> str:
         w, a = self.weight, self.act

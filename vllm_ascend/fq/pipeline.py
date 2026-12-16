@@ -622,6 +622,20 @@ class PipelineConfig:
             return None
         return (best.weight, best.act)
 
+    def resolve_host_grid(self, prefix: str, layer_type: str | None = None) -> str | None:
+        """Declared int8 re-encode grid of the best-matching ``hosts`` rule (work-34 M2).
+
+        Parallel to :meth:`resolve_host` on purpose: that method's (weight, act) contract is
+        pinned by tests, and grid is an optional declaration most specs never set.
+        """
+        best: HostRule | None = None
+        for rule in self.hosts:
+            if not rule.matches(prefix, layer_type):
+                continue
+            if best is None or (rule.specificity, -rule.tier) > (best.specificity, -best.tier):
+                best = rule
+        return best.grid if best is not None else None
+
     def resolve(self, prefix: str, layer_type: str | None = None) -> LayerSpec | None:
         """Return the layer's spec, or ``None`` when the layer must stay FLOAT.
 
@@ -653,7 +667,13 @@ class PipelineConfig:
             merged = hits[0].overrides if merged is None else hits[0].overrides.merged(merged)
         if merged is None:
             return None
-        return merged.to_layer_spec(None)
+        spec = merged.to_layer_spec(None)
+        grid = self.resolve_host_grid(prefix, layer_type)
+        if grid is not None:
+            from dataclasses import replace as _dc_replace
+
+            spec = _dc_replace(spec, grid=grid)
+        return spec
 
     def describe(self) -> str:
         return (

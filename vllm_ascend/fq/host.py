@@ -145,6 +145,16 @@ class Int8DynamicHostProfile(_DelegatingWeightProfile):
     is_identity = False
     name = "int8"
 
+    def __init__(self, base=None, grid: str | None = None) -> None:
+        #: int8 re-encode grid (work-34 M2): None/"on_grid" reuse the host calibration
+        #: grid (default, unchanged); "fresh" derives a new symmetric grid.
+        if grid is not None and grid not in ("fresh", "on_grid"):
+            raise ValueError(
+                f"[fake_quant_pipeline] {type(self).__name__} grid must be 'fresh' or "
+                f"'on_grid' (the two int8 re-encode grids), got {grid!r}.")
+        super().__init__(base=base)
+        self._grid = grid
+
     def _default_base(self):
         # Imported lazily: the w8a8 package imports the fake_quant_pipeline package,
         # so a module-level import here is circular.
@@ -218,10 +228,26 @@ class Int8DynamicHostProfile(_DelegatingWeightProfile):
         return zero.data.to(device=weight.device, dtype=torch.float32)
 
     def encode_weight(self, layer: torch.nn.Module, weight: torch.Tensor) -> None:
-        """Write INT8 weights and scales, leaving the stored offset untouched."""
+        """Write INT8 weights and scales, leaving the stored offset untouched.
+
+        Default re-encode is on-grid: reuse the host calibration scale, which is the
+        Ascend kernel's dequant contract. ``grid="fresh"`` (declared per layer through
+        ``hosts``) derives a new symmetric grid instead; it is refused for a layer with
+        a nonzero offset, which fresh would silently drop.
+        """
         weight_shape = layer.weight.data.shape
         host_scale = layer.weight_scale.data
-        codes, scale = encode_int8_channel_weights(weight, host_scale, self._offset_float(layer))
+        offset = self._offset_float(layer)
+        if self._grid == "fresh":
+            if offset is not None and bool(offset.any()):
+                raise ValueError(
+                    "[fake_quant_pipeline] grid='fresh' would silently drop the asymmetric "
+                    "zero point; 'on_grid' is the only legal grid for this layer.")
+            from .codecs import encode_int8_fresh
+
+            codes, scale = encode_int8_fresh(weight)
+        else:
+            codes, scale = encode_int8_channel_weights(weight, host_scale, offset)
         layer.weight.data = codes.reshape(weight_shape)
         layer.weight_scale.data = scale.to(host_scale.dtype).reshape(host_scale.shape)
 
