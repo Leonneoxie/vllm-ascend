@@ -251,8 +251,9 @@ def encode_int8_runtime_on_grid(x: torch.Tensor, host_scale: torch.Tensor) -> tu
 #
 #   encode_int8_fresh   derive a new symmetric grid (amax/127, clamp -127..127). The injector
 #                       owns the grid, so it fits the QDQ'd values exactly. Used by the
-#                       runtime-hook / plugin routes, which write (codes, scale) back to the
-#                       layer and let the native path consume the pair as a unit.
+#                       host-inline / post-load-carrier routes (api.inject_weights -> proxy.
+#                       inject_weight), which write (codes, scale) back to the layer and let
+#                       the native path consume the pair as a unit.
 #
 #                       This mode is symmetric-only, and that is safe *only* because those routes
 #                       refuse asymmetric checkpoints up front: ``proxy._check_offset`` raises
