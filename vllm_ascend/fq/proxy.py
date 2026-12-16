@@ -281,9 +281,15 @@ def _inject_segments(module: torch.nn.Module, prefix: str, axis: str, planned, c
 
 
 def inject_weight(
-    module: torch.nn.Module, codec: Any, layout: Any, prefix: str, axis: str | None = None
+    module: torch.nn.Module, codec: Any, layout: Any, prefix: str, axis: str | None = None,
+    grid: str | None = None,
 ) -> bool:
     """Decode -> QDQ -> encode one module in place. Returns True when it injected.
+
+    ``grid`` declares the int8 re-encode semantics (work-34 M2): ``"fresh"`` derives a new
+    symmetric grid, ``"on_grid"`` reuses the host calibration grid. ``None`` keeps each
+    layout's implicit default (runtime shapes -> on_grid, checkpoint shapes -> fresh), so
+    declaration-free specs behave exactly as before.
 
     ``layout`` may be a plain layout name, or a segment spec
     ``{"segments": [{"label": ..., "layout": ...}, ...]}`` for a fused linear. Fused modules have
@@ -320,6 +326,8 @@ def inject_weight(
         trace.record(prefix, axis, layout, "identity", 0)
         return True
     lay = build_layout(layout)
+    if grid is not None and grid not in ("fresh", "on_grid"):
+        raise ValueError(f"[fq] {prefix}: grid must be 'fresh' or 'on_grid', got {grid!r}")
     if not lay.offset_params:
         _check_offset(module, prefix)
     weight, scale, wname, sname = _pick(module, lay)
@@ -377,6 +385,11 @@ def inject_weight(
         )
         return False
     if not lay.scale_params:  # bf16 host: QDQ the weight, no scale to re-encode
+        if grid is not None:
+            raise ValueError(
+                f"[fq] {prefix}: grid={grid!r} is declared for layout {lay.name!r}, which has "
+                "no host scale to re-encode against (bf16 host); remove the grid declaration "
+                "or declare a quantized host layout")
         # Load-time injection on a large model is dominated by device<->host copies.
         # For plain floating-point hosts every codec op works on the device too, so do
         # the whole QDQ there and copy in place (bf16 copy_ is allowed).
@@ -449,19 +462,41 @@ def inject_weight(
             _mark(f"skip-shape {prefix} {detail}")
             _skip_file(prefix, detail)
             return False
+        #: The re-encode grid actually in effect: an explicit declaration wins; otherwise
+        #: each layout keeps its implicit default (runtime shapes arrive post-prepare with
+        #: the host grid already applied -> on_grid; checkpoint shapes -> fresh). work-34 M2.
+        grid_effective = grid or ("on_grid" if lay.name == "int8_per_channel_rt" else "fresh")
+        if grid_effective == "fresh" and offset is not None and bool(_cpu(offset).any()):
+            raise ValueError(
+                f"[fq] {prefix}: grid='fresh' would silently drop the asymmetric zero point; "
+                "'on_grid' is the only legal grid for a layer with a nonzero weight_offset")
         if lay.name == "int8_per_channel_rt":
-            from .codecs import encode_int8_runtime_on_grid
-
             # Target weight codecs group the logical input dimension (last axis).
             logical = decoded.t().contiguous()
-            target = codec.fake_quant(logical)
-            if target.shape != logical.shape or not torch.isfinite(target).all():
+            target_logical = codec.fake_quant(logical)
+            if target_logical.shape != logical.shape or not torch.isfinite(target_logical).all():
                 raise ValueError(f"[fq] {prefix}: invalid runtime target QDQ result")
-            target = target.t().contiguous()
-            encoded = encode_int8_runtime_on_grid(target, _cpu(scale))
+            target = target_logical.t().contiguous()
+            if grid_effective == "on_grid":
+                from .codecs import encode_int8_runtime_on_grid
+
+                encoded = encode_int8_runtime_on_grid(target, _cpu(scale))
+            else:
+                from .codecs import encode_int8_fresh
+
+                # fresh derives its scale per logical row: encode in the logical
+                # orientation, then bring the codes back to the physical shape.
+                codes_logical, scale_logical = encode_int8_fresh(target_logical)[:2]
+                encoded = (codes_logical.t().contiguous(), scale_logical)
         else:
             target = codec.fake_quant(decoded)
-            encoded = lay.encode(target, lay.block_size)
+            if grid_effective == "on_grid":
+                from .codecs import encode_int8_on_grid
+
+                host_off = _cpu(offset) if offset is not None else torch.zeros_like(_cpu(scale))
+                encoded = encode_int8_on_grid(target, _cpu(scale), host_off)
+            else:
+                encoded = lay.encode(target, lay.block_size)
         requant, new_scale = encoded[0], encoded[1]
         new_offset = encoded[2] if len(encoded) > 2 else None
         if requant.shape != weight.shape:
@@ -507,7 +542,8 @@ def inject_weight(
     _FQ_INJECTED_COUNT += 1
     from . import trace
 
-    trace.record(prefix, axis, lay.name, getattr(codec, "describe", lambda: "?")(), weight.numel())
+    trace.record(prefix, axis, lay.name, getattr(codec, "describe", lambda: "?")(), weight.numel(),
+                 grid=grid_effective)
     trace.record_timing(prefix, axis, lay.name, weight.numel(), _time.perf_counter() - _t0, path="cpu")
     logger.info(
         "[fq] injected %s layer=%s layout=%s weights=%d",

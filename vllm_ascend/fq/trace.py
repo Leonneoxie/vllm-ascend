@@ -36,13 +36,19 @@ def _emit_mark(label: str, prefix: str) -> None:
     print(f"[{label}] {prefix} {time.time():.3f}", file=sys.stderr, flush=True)
 
 
-def record(prefix: str, axis: str | None, layout: str, codec: str, numel: int) -> None:
-    """Record one injection; flush while the set is small so runs stay observable."""
+def record(prefix: str, axis: str | None, layout: str, codec: str, numel: int,
+           grid: str | None = None) -> None:
+    """Record one injection; flush while the set is small so runs stay observable.
+
+    ``grid`` is the int8 re-encode grid actually in effect (``"fresh"`` / ``"on_grid"``),
+    or None when the layout carries no re-encode semantics (bf16 host, identity codec).
+    """
     _RECORDS[prefix] = {
         "axis": axis,
         "layout": layout,
         "codec": codec,
         "numel": int(numel),
+        "grid": grid,
     }
     _emit_mark("fq_weight_hit" if str(axis) != "activation" else "fq_act_hit", prefix)
     if trace_path() is not None:

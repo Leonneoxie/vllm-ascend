@@ -150,7 +150,8 @@ def resolve_injection_layout(spec: dict[str, Any], adapter: Any, axis: str,
             or (spec.get("layouts") or {}).get(axis))
 
 
-def _inject_descend(module, codec: Any, layout: Any, name: str, axis: str) -> bool:
+def _inject_descend(module, codec: Any, layout: Any, name: str, axis: str,
+                    grid: str | None = None) -> bool:
     """Inject into a container module's children when the tensors live one level down.
 
     A fused-MoE runner holds no tensors itself: ``...mlp.experts`` is the runner and
@@ -166,9 +167,21 @@ def _inject_descend(module, codec: Any, layout: Any, name: str, axis: str) -> bo
     for child_name, child in module.named_children():
         if not any(True for _ in child.parameters(recurse=False)):
             continue
-        if inject_weight(child, codec, layout, f"{name}.{child_name}", axis):
+        if inject_weight(child, codec, layout, f"{name}.{child_name}", axis, grid=grid):
             hit = True
     return hit
+
+
+def resolve_grid(spec: dict[str, Any], axis: str, name: str) -> str | None:
+    """Declared int8 re-encode grid for one module: ``module_grids[name] -> grids[axis] -> None``.
+
+    ``None`` keeps each layout's implicit default inside :func:`proxy.inject_weight`
+    (runtime shapes -> on_grid, checkpoint shapes -> fresh), so declaration-free specs
+    behave exactly as before. Values are validated at parse time (``config._GRID_VALUES``);
+    for MoE descent the parent module name is the declaration key.
+    """
+    return ((spec.get("module_grids") or {}).get(name)
+            or (spec.get("grids") or {}).get(axis))
 
 
 def inject_model(model: Any, spec: dict[str, Any]) -> int:
@@ -212,9 +225,10 @@ def inject_model(model: Any, spec: dict[str, Any]) -> int:
             continue
         codec = codecs.get(axis) or _codec_for(spec, axis)
         codecs[axis] = codec
-        if inject_weight(module, codec, layout, name, axis):
+        grid = resolve_grid(spec, axis, name)
+        if inject_weight(module, codec, layout, name, axis, grid=grid):
             touched += 1
-        elif _inject_descend(module, codec, layout, name, axis):
+        elif _inject_descend(module, codec, layout, name, axis, grid=grid):
             touched += 1
         else:
             # A silent skip is how the expert axis stayed at zero for three runs: the tensors
