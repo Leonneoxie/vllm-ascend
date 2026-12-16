@@ -117,26 +117,37 @@ def _pick(module: torch.nn.Module, layout: Layout):
 def _to_nd(tensor: torch.Tensor) -> torch.Tensor:
     """Return an ND view of ``tensor`` (Ascend keeps some weights in FRACTAL_NZ).
 
-    Device->host copies of an internal-format tensor are rejected
-    (``npu_format_cast ... non-contiguous tensor with internal format``), so the
-    tensor must be converted to ND on the device first. ``0`` is ``ACL_FORMAT_ND``.
+    Device->host copies of an internal-format tensor are rejected, so the tensor must be converted
+    to ND on the device first. The vendor's own ``restore_weights_for_rl_loading`` does
+    ``transpose(-1, -2)`` and only then ``npu_format_cast(..., 2)``; on 950 the cast refuses a
+    non-contiguous internal-format tensor (ERR01007), so the transposed path is attempted second.
+    Every candidate is shape-checked: a transposed ND result would decode as the wrong matrix, and
+    a silent mis-shape is worse than a refusal.
     """
     import torch_npu  # noqa: PLC0415 - optional dependency, only on Ascend
 
-    # 2 is ACL_FORMAT_ND (vendor code restores ND with npu_format_cast(x, 2)); 0 is NCHW and the
-    # cast rejects it with "ERR01007 acnnn interface not supported" on 950.
-    nd_format = 2
+    nd_format = 2  # ACL_FORMAT_ND (0 is NCHW)
     base = tensor.detach()
-    # The aclnn format cast rejects non-contiguous internal-format tensors, so try the
-    # contiguous variant first and fall back to the raw one. Build each candidate *inside*
-    # the try: on an internal-format tensor `.contiguous()` itself fails with the very same
-    # "clone do not support internal format" error, and evaluating it eagerly skipped the cast.
-    for make in (base.contiguous, lambda: base):
+    expected = tuple(base.shape)
+
+    def cast(candidate):
         try:
-            return torch_npu.npu_format_cast(make(), nd_format)
-        except Exception:  # noqa: BLE001 - try the next variant
-            continue
-    return base
+            out = torch_npu.npu_format_cast(candidate, nd_format)
+        except Exception:  # noqa: BLE001 - try the next candidate
+            return None
+        return out if tuple(out.shape) == expected else None
+
+    direct = cast(base)
+    if direct is not None:
+        return direct
+    try:
+        flipped = torch_npu.npu_format_cast(base.transpose(-1, -2), nd_format)
+    except Exception:  # noqa: BLE001 - neither orientation convertable
+        return base
+    if tuple(flipped.shape) == expected:
+        return flipped
+    back = flipped.transpose(-1, -2)
+    return back if tuple(back.shape) == expected else base
 
 
 def _cpu(tensor: torch.Tensor | None) -> torch.Tensor | None:
@@ -285,6 +296,12 @@ def _inject_segments(module: torch.nn.Module, prefix: str, axis: str, planned, c
     return True
 
 
+#: Layouts whose int8 re-encode honours an explicit ``grid`` declaration (work-34 M2/M3).
+#: Declaring a grid for anything else is a configuration error, refused loudly: the
+#: encoder for these layouts is int8-specific and silently misapplying it would corrupt.
+_GRID_LAYOUTS = ("int8_per_channel", "int8_per_channel_rt", "int8_per_channel_asym")
+
+
 def inject_weight(
     module: torch.nn.Module, codec: Any, layout: Any, prefix: str, axis: str | None = None,
     grid: str | None = None,
@@ -333,6 +350,10 @@ def inject_weight(
     lay = build_layout(layout)
     if grid is not None and grid not in ("fresh", "on_grid"):
         raise ValueError(f"[fq] {prefix}: grid must be 'fresh' or 'on_grid', got {grid!r}")
+    if grid is not None and lay.name not in _GRID_LAYOUTS:
+        raise ValueError(
+            f"[fq] {prefix}: grid is declared for layout {lay.name!r}, which has no int8 "
+            f"re-encode grid (legal layouts: {sorted(_GRID_LAYOUTS)}); remove the declaration")
     if not lay.offset_params:
         _check_offset(module, prefix)
     weight, scale, wname, sname = _pick(module, lay)
@@ -390,11 +411,7 @@ def inject_weight(
         )
         return False
     if not lay.scale_params:  # bf16 host: QDQ the weight, no scale to re-encode
-        if grid is not None:
-            raise ValueError(
-                f"[fq] {prefix}: grid={grid!r} is declared for layout {lay.name!r}, which has "
-                "no host scale to re-encode against (bf16 host); remove the grid declaration "
-                "or declare a quantized host layout")
+        # (a grid declaration cannot reach here: the _GRID_LAYOUTS guard above refuses it)
         # Load-time injection on a large model is dominated by device<->host copies.
         # For plain floating-point hosts every codec op works on the device too, so do
         # the whole QDQ there and copy in place (bf16 copy_ is allowed).
