@@ -30,8 +30,15 @@ ALLOWED_KEYS = frozenset({
     "schema", "version", "notes",
     "model_type", "adapter", "layouts", "module_layouts", "targets", "module_targets",
     "scopes", "exclude", "runtime_layouts", "loader_hook", "moe_layout", "moe_boundary", "fused", "fused_basis", "scope", "only_axes",
-    "act", "route",
+    "act", "route", "grids", "module_grids",
 })
+
+#: The two legal int8 re-encode grids, same value domain as ``pipeline._GRID_VALUES``
+#: (declared here too because config.py must stay importable standalone - see
+#: ``_validate_target``). ``fresh`` derives a new symmetric grid (amax/127);
+#: ``on_grid`` reuses the host calibration grid (offset-aware). Absent declaration
+#: keeps every executor on its current implicit default.
+_GRID_VALUES = ("fresh", "on_grid")
 
 #: legacy variable -> configuration key it used to feed
 LEGACY_ENV: dict[str, str] = {
@@ -41,7 +48,8 @@ LEGACY_ENV: dict[str, str] = {
     "FQ_MODEL_TYPE": "model_type",
 }
 
-_DICT_KEYS = ("layouts", "module_layouts", "runtime_layouts", "targets", "module_targets", "scopes", "fused")
+_DICT_KEYS = ("layouts", "module_layouts", "runtime_layouts", "targets", "module_targets", "scopes", "fused",
+              "grids", "module_grids")
 _LIST_KEYS = ("exclude", "only_axes")
 
 
@@ -115,6 +123,13 @@ def validate(document: Mapping[str, Any]) -> dict:
             family = target.get("family")
             if family is not None:
                 _validate_target(family, target.get("bits"))  # raises with the matrix
+    for source in ("grids", "module_grids"):
+        entries = document.get(source) or {}
+        for name, grid in entries.items():
+            if grid is not None and grid not in _GRID_VALUES:
+                raise ValueError(
+                    f"{source}.{name} must be one of {list(_GRID_VALUES)} (the two int8 "
+                    f"re-encode grids); got {grid!r}")
     unknown_scope = sorted(set(document.get("scopes") or {})
                            - {"attn", "linear_attn", "moe", "mlp", "dense"})
     if unknown_scope:

@@ -123,3 +123,41 @@ def test_grouped_masked_is_rejected_as_unimplemented():
 def test_per_expert_and_stacked_remain_valid():
     config.validate({"schema": "fq-config/1", "moe_layout": "per_expert"})
     config.validate({"schema": "fq-config/1", "moe_layout": "stacked"})
+
+
+# ---- grid declaration (work-34 M2-pre: schema acceptance on the carrier side) ----
+def test_grids_declaration_loads(tmp_path):
+    path = _write(tmp_path, {
+        'schema': 'fq-config/1',
+        'model_type': 'qwen3',
+        'targets': {'default': {'family': 'int', 'bits': 4}},
+        'grids': {'mlp_down': 'on_grid'},
+        'module_grids': {'model.layers.0.mlp.down_proj': 'fresh'},
+    })
+    loaded = config.load(path)
+    assert loaded['grids']['mlp_down'] == 'on_grid'
+    assert loaded['module_grids']['model.layers.0.mlp.down_proj'] == 'fresh'
+
+
+@pytest.mark.parametrize("bad", ["hybrid", "ON_GRID", "", 3])
+def test_unknown_grid_value_fails(tmp_path, bad):
+    path = _write(tmp_path, {
+        'schema': 'fq-config/1',
+        'model_type': 'qwen3',
+        'targets': {'default': {'family': 'int', 'bits': 4}},
+        'grids': {'mlp_down': bad},
+    })
+    with pytest.raises(ValueError, match="must be one of"):
+        config.load(path)
+
+
+def test_grids_must_be_an_object(tmp_path):
+    path = _write(tmp_path, {
+        'schema': 'fq-config/1',
+        'model_type': 'qwen3',
+        'targets': {'default': {'family': 'int', 'bits': 4}},
+        'grids': 'on_grid',
+    })
+    with pytest.raises(ValueError, match="must be an object"):
+        config.load(path)
+
