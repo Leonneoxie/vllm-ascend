@@ -140,14 +140,9 @@ def _to_nd(tensor: torch.Tensor) -> torch.Tensor:
     direct = cast(base)
     if direct is not None:
         return direct
-    try:
-        flipped = torch_npu.npu_format_cast(base.transpose(-1, -2), nd_format)
-    except Exception:  # noqa: BLE001 - neither orientation convertable
-        return base
-    if tuple(flipped.shape) == expected:
-        return flipped
-    back = flipped.transpose(-1, -2)
-    return back if tuple(back.shape) == expected else base
+    # Do NOT transpose-and-cast here: on 950 that path faults with an aicpu exception (507018),
+    # taking the whole engine down. A clean refusal is the only safe fallback.
+    return base
 
 
 def _cpu(tensor: torch.Tensor | None) -> torch.Tensor | None:
