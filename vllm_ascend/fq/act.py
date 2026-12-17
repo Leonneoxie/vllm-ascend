@@ -73,6 +73,14 @@ def _trace_module():
         return module
 
 
+def _compiling() -> bool:
+    """True while torch.compile traces this forward (non-eager vLLM compiles the model)."""
+    try:
+        return bool(torch.compiler.is_compiling())
+    except Exception:  # noqa: BLE001 - older torch has no torch.compiler
+        return False
+
+
 def wrap_module(module: torch.nn.Module, codec: Any, prefix: str, axis: str | None = None) -> bool:
     """Wrap ``module.forward`` so its first positional tensor is QDQ'd. Idempotent."""
     if getattr(module, "_fq_act_wrapped", False):
@@ -81,8 +89,6 @@ def wrap_module(module: torch.nn.Module, codec: Any, prefix: str, axis: str | No
 
     @functools.wraps(original)
     def wrapped(*args, **kwargs):
-        trace = _trace_module()
-
         tensor = args[0] if args and isinstance(args[0], torch.Tensor) else None
         key = "args0"
         if tensor is None and isinstance(kwargs.get("hidden_states"), torch.Tensor):
@@ -94,8 +100,14 @@ def wrap_module(module: torch.nn.Module, codec: Any, prefix: str, axis: str | No
                 args = (quantized, *args[1:])
             else:
                 kwargs["hidden_states"] = quantized
-            trace.record(f"{prefix}#act", axis, "act",
-                         getattr(codec, "describe", lambda: "?")(), quantized.numel())
+            # The trace/marker path prints and calls time.time(), which torch.compile cannot
+            # trace (dynamo raises "Attempted to call function marked as skipped: time.time").
+            # Under compilation the QDQ itself is traced into the graph; only the Python-side
+            # bookkeeping is skipped, so non-eager serving works (H3 graph-capture criterion).
+            if not _compiling():
+                trace = _trace_module()
+                trace.record(f"{prefix}#act", axis, "act",
+                             getattr(codec, "describe", lambda: "?")(), quantized.numel())
         return original(*args, **kwargs)
 
     module.forward = wrapped
