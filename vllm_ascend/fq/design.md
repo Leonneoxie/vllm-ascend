@@ -25,12 +25,12 @@ module.weight (仍是宿主布局, 但数值里已带目标格式误差)
 
 | 层 | 文件 | 回答 |
 |---|---|---|
-| config（spec） | `config.py` / `runtime.py` | 谁/什么/哪里：模型类型、轴、宿主 layout、目标 family/bits、排除项 |
+| config（spec） | `config.py` / `injection.py` | 谁/什么/哪里：模型类型、轴、宿主 layout、目标 family/bits、排除项 |
 | 模型事实 | `adapters/` | 每个家族的模块名 glob、宿主 layout、cache_hook、默认排除——**轴词表单源** |
 | 宿主数学 | `codecs.py` | 每个宿主 layout 的 decode/encode 对（bf16 / int8_per_channel(+asym) / int8_per_group / fp8_block32 / mxfp8 / mxfp8_in / mxfp4_packed）|
 | 目标数学 | `dtypes/` | 目标 family（hifp / mxfp / int，各 4/8 bit）的 `fake_quant` |
 | 注入器 | `proxy.py` | 唯一的 `inject_weight`；融合层走 `segments.py`（按段 decode/QDQ/encode）|
-| 模型级遍历 | `runtime.py` | `inject_model`：按 adapter 词表选点、**布局双坐标**裁决（`resolve_injection_layout`：运行时布局优先于 checkpoint 布局）|
+| 模型级遍历 | `injection.py` | `inject_model`：按 adapter 词表选点、**布局双坐标**裁决（`resolve_injection_layout`：运行时布局优先于 checkpoint 布局）|
 | 专家 | `quantization/methods/fake_quant_pipeline/moe_scheme.py` | `*.experts.*` 的逐专家注入，由注册 scheme 承担 |
 | 激活 | `act.py` | 算子边界的激活 QDQ（`OPERATOR_SUFFIXES` 白名单），幂等 + 必落 `#act` trace |
 | 接缝 | `postload.py` | **post-load carrier**：宿主加载与准备完成后只改数据（见下节）|

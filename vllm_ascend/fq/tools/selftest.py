@@ -122,7 +122,7 @@ def _bf16_spec(model_type: str, archs: list[str], axes: list[str]) -> dict:
 
 def _scenario(name: str, model: torch.nn.Module, spec: dict, expect: int) -> int:
     from vllm_ascend.fq import trace
-    from vllm_ascend.fq.runtime import inject_model
+    from vllm_ascend.fq.injection import inject_model
 
     trace.reset()
     touched = inject_model(model, spec)
@@ -143,7 +143,7 @@ def _scenario(name: str, model: torch.nn.Module, spec: dict, expect: int) -> int
 def _scenario_act() -> None:
     """Weight + activation injection: output must change, wrapper must be idempotent."""
     from vllm_ascend.fq import trace
-    from vllm_ascend.fq.runtime import inject_model
+    from vllm_ascend.fq.injection import inject_model
 
     torch.manual_seed(0)
     model = _dense()
@@ -231,7 +231,7 @@ def _scenario_e8m0_bitcast() -> None:
 
     from vllm_ascend.fq.codecs import decode_mxfp8_in
     from vllm_ascend.fq.proxy import inject_weight
-    from vllm_ascend.fq.runtime import _codec_for
+    from vllm_ascend.fq.injection import _codec_for
 
     in_dim, out_dim, block = 256, 128, 32
     weight = (torch.randn(in_dim, out_dim) * 0.05).to(torch.float8_e4m3fn)

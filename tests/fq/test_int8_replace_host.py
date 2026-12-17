@@ -69,12 +69,12 @@ def test_replace_profile_decodes_int8_to_bf16_and_does_not_write_back(fq):
     )
 
     target = torch.tensor([[1.0, -2.0], [0.5, 1.5]], dtype=torch.bfloat16)
-    original_weight = layer.weight.clone()
     original_scale = layer.weight_scale.clone()
     profile.encode_weight(layer, target)
-    assert torch.equal(layer._fq_replace_weight, target)
-    assert layer._fq_replace_weight.dtype == torch.bfloat16
-    assert torch.equal(layer.weight, original_weight), "replace must not re-encode INT8 weights"
+    assert isinstance(layer.weight, torch.nn.Parameter)
+    assert layer.weight.dtype == torch.bfloat16
+    assert torch.equal(layer.weight, target)
+    assert not hasattr(layer, "_fq_replace_weight"), "replace must not shadow the stored parameter"
     assert torch.equal(layer.weight_scale, original_scale), "replace must not rewrite host scales"
 
 
@@ -100,9 +100,16 @@ def test_replace_apply_uses_bf16_linear_and_never_calls_the_native_kernel(fq):
 def test_replace_profile_prepares_the_native_layout_once(fq):
     base = _Base()
     profile = fq.host.Int8ReplaceHostProfile(base=base)
-    layer = _layer()
-    profile.prepare_weights_after_loading(layer, None)
-    profile.prepare_weights_after_loading(layer, None)
+    # An untouched INT8 layer still uses the native preparation once (host-only path).
+    native_layer = _layer()
+    profile.prepare_weights_after_loading(native_layer, None)
+    profile.prepare_weights_after_loading(native_layer, None)
+    assert base.prepared == 1
+
+    # A replaced layer holds bf16 weights and must skip native INT8 preparation.
+    replaced = _layer()
+    profile.encode_weight(replaced, torch.ones(2, 2, dtype=torch.bfloat16))
+    profile.prepare_weights_after_loading(replaced, None)
     assert base.prepared == 1
 
 

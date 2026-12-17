@@ -198,7 +198,7 @@ def test_a_computed_output_is_requantised_at_the_next_boundary(act):
 
 # ---- 5. the native consumer receives exactly the target QDQ --------------------
 def test_activation_codec_is_explicitly_activation_mode(act):
-    runtime = importlib.import_module("vllm_ascend.fq.runtime")
+    runtime = importlib.import_module("vllm_ascend.fq.injection")
     codec = runtime._codec_for(spec_with({"family": "mxfp", "bits": 8}), "mlp_down", kind="act")
     assert codec.is_act is True
 
@@ -210,7 +210,7 @@ def test_activation_only_does_not_require_weight_layout(act):
 
 
 def test_consumer_receives_exact_target_qdq(act):
-    runtime = importlib.import_module("vllm_ascend.fq.runtime")
+    runtime = importlib.import_module("vllm_ascend.fq.injection")
     model = build_model()
     spec = spec_with({"family": "mxfp", "bits": 8})
     act.wrap_model(model, spec, AXES)

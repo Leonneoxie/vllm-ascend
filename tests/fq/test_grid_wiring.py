@@ -35,7 +35,7 @@ def fq(monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm_ascend", va)
     monkeypatch.setitem(sys.modules, "vllm_ascend.fq", pkg)
     mods = SimpleNamespace(
-        runtime=importlib.import_module("vllm_ascend.fq.runtime"),
+        runtime=importlib.import_module("vllm_ascend.fq.injection"),
         proxy=importlib.import_module("vllm_ascend.fq.proxy"),
         codecs=importlib.import_module("vllm_ascend.fq.codecs"),
         trace=importlib.import_module("vllm_ascend.fq.trace"),

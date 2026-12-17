@@ -52,7 +52,7 @@ def _load():
         "vllm.model_executor.models.registry": registry_mod,
     })
 
-    runtime = types.ModuleType("vllm_ascend.fq.runtime")
+    runtime = types.ModuleType("vllm_ascend.fq.injection")
 
     def inject_model(model, spec):
         calls.append(f"inject:{spec.get('tag')}")
@@ -70,7 +70,7 @@ def _load():
     sys.modules.update({
         "vllm_ascend": types.ModuleType("vllm_ascend"),
         "vllm_ascend.fq": fq_pkg,
-        "vllm_ascend.fq.runtime": runtime,
+        "vllm_ascend.fq.injection": runtime,
         "vllm_ascend.fq.api": api,
     })
 
@@ -100,7 +100,7 @@ def test_second_install_is_a_no_op():
 
 def test_a_broken_carrier_does_not_break_serving():
     module, _, order, FakeModel = _load()
-    sys.modules["vllm_ascend.fq.runtime"].inject_model = (
+    sys.modules["vllm_ascend.fq.injection"].inject_model = (
         lambda model, spec: (_ for _ in ()).throw(RuntimeError("boom"))
     )
     module.wrap_load_weights(FakeModel, {"tag": "boom"})

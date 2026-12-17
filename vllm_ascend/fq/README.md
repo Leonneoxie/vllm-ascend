@@ -9,7 +9,7 @@ config (spec)          who/what/where: axes, layouts, targets, excludes
   └─ dtypes/           per-target math: hifp4 / hifp8 / mxfp8 / int (fake-quant)
   └─ proxy.py          the only injector: decode -> QDQ -> encode, once per module
   └─ act.py            activation axis: QDQ on every forward (idempotent)
-  └─ runtime.py        route C: patch the model's after-load hook (FQ_SPEC)
+  └─ injection.py        route C: patch the model's after-load hook (FQ_SPEC)
   └─ trace.py          facts: weights/acts counts, by_axis, JSON dump
 ```
 

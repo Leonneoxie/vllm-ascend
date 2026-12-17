@@ -20,7 +20,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]  # repository root
 
 _rt_spec = importlib.util.spec_from_file_location(
-    "fq_runtime_under_test", str(ROOT / "vllm_ascend" / "fq" / "runtime.py"))
+    "fq_runtime_under_test", str(ROOT / "vllm_ascend" / "fq" / "injection.py"))
 runtime = importlib.util.module_from_spec(_rt_spec)
 sys.modules["fq_runtime_under_test"] = runtime
 _rt_spec.loader.exec_module(runtime)

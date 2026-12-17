@@ -15,7 +15,7 @@ import argparse
 import torch
 
 from vllm_ascend.fq.proxy import inject_weight
-from vllm_ascend.fq.runtime import _codec_for
+from vllm_ascend.fq.injection import _codec_for
 
 #: (name, axis, layout, weight shape, scale shape) in *post-load* form
 #: shapes measured on the real runtime (V4.1, 2026-12-02), scaled down:

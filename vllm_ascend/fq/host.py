@@ -258,24 +258,38 @@ class Int8ReplaceHostProfile(Int8DynamicHostProfile):
 
     Insert (``host="int8"``) keeps the native INT8 dynamic quantiser and kernel and
     stacks the target QDQ before them (double quantization).  Replace decodes the
-    stored INT8 weight once, applies the target weight QDQ, keeps that bf16 tensor for
-    compute, and runs the activation target QDQ once before ``F.linear`` - the native
-    INT8 quantiser and matmul are not called.  Declaration/preparation still come from
-    the native W8A8 scheme so the checkpoint loader and parameter layout are unchanged.
+    stored INT8 weight once, applies the target weight QDQ, **replaces** the stored
+    INT8 parameter with the bf16 compute weight (freeing the INT8 storage), and runs
+    the activation target QDQ once before ``F.linear`` - the native INT8 quantiser and
+    matmul are not called.  Declaration still comes from the native W8A8 scheme so the
+    checkpoint loader maps the checkpoint tensors; post-load preparation is skipped
+    because the INT8 layout is never consumed.
     """
 
     is_identity = False
     name = "int8_replace"
 
     def encode_weight(self, layer: torch.nn.Module, weight: torch.Tensor) -> None:
-        setattr(layer, "_fq_replace_weight", weight.detach().to(torch.bfloat16).contiguous())
+        # Replace (not shadow) the stored parameter: keeping the INT8 tensor alive next to
+        # the bf16 copy doubles memory and makes full-model replace need ~3x the checkpoint.
+        layer.weight = torch.nn.Parameter(
+            weight.detach().to(torch.bfloat16).contiguous(), requires_grad=False
+        )
+
+    def prepare_weights_after_loading(self, layer: torch.nn.Module, scheme) -> None:
+        weight = getattr(layer, "weight", None)
+        if weight is not None and weight.is_floating_point():
+            # The INT8 parameter was replaced by the bf16 target weight; the native
+            # transpose/NZ preparation must not run on it.
+            return None
+        return super().prepare_weights_after_loading(layer, scheme)
 
     def apply(self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
-        weight = getattr(layer, "_fq_replace_weight", None)
-        if weight is None:
-            # No target weight was injected for this layer: preserve the native host path.
-            return self.base.apply(layer, x, bias)
-        return F.linear(x, weight.to(x.dtype), bias)
+        weight = getattr(layer, "weight", None)
+        if weight is not None and weight.is_floating_point():
+            return F.linear(x, weight.to(x.dtype), bias)
+        # No target weight was injected for this layer: preserve the native host path.
+        return self.base.apply(layer, x, bias)
 
 
 class Int8StaticHostProfile(Int8DynamicHostProfile):

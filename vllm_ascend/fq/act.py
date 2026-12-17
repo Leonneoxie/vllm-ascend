@@ -110,7 +110,7 @@ def wrap_model(model: torch.nn.Module, spec: dict[str, Any], axes: dict[str, Any
     Non-operator modules (attention blocks, norms) are skipped on purpose: wrapping them would
     quantise the same tensor twice whenever a fused operator calls into them.
     """
-    from .runtime import _axis_for, _codec_for
+    from .injection import _axis_for, _codec_for
     from .adapters import resolve_adapter
 
     adapter = resolve_adapter(spec.get("model_type"), tuple(spec.get("architectures") or ()))

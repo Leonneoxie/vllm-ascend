@@ -27,7 +27,7 @@ def _load(relative: str, name: str):
 
 
 def test_weight_target_distinguishes_flat_nested_and_activation_only():
-    runtime = _load("runtime.py", "fq_runtime_act_only_test")
+    runtime = _load("injection.py", "fq_runtime_act_only_test")
     assert runtime._weight_target({"act": {"family": "mxfp", "bits": 8}}) is None
     flat = {"family": "hifp", "bits": 4, "act": {"family": "mxfp", "bits": 8}}
     assert runtime._weight_target(flat) is flat
@@ -101,7 +101,7 @@ def _fake_model():
 
 
 def test_activation_only_spec_skips_weight_injection_but_wraps_activation(monkeypatch):
-    runtime = _load("runtime.py", "fq_runtime_act_only_loop_test")
+    runtime = _load("injection.py", "fq_runtime_act_only_loop_test")
     seen = {"act_wrapped": 1}
     _install_stubs(monkeypatch, seen)
     monkeypatch.setattr(runtime, "_codec_for", lambda *a, **k: pytest.fail("weight codec built"))
@@ -118,7 +118,7 @@ def test_activation_only_spec_skips_weight_injection_but_wraps_activation(monkey
 
 
 def test_flat_weight_target_still_injects_weight(monkeypatch):
-    runtime = _load("runtime.py", "fq_runtime_weight_loop_test")
+    runtime = _load("injection.py", "fq_runtime_weight_loop_test")
     seen = {}
     _install_stubs(monkeypatch, seen)
     monkeypatch.setattr(runtime, "_codec_for", lambda *a, **k: object())

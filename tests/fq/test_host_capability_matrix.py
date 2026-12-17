@@ -115,7 +115,7 @@ def test_grid_declaration_is_wired_and_walled_on_both_families():
     ``grid_effective`` behind a layout whitelist; the scheme consumes the ``hosts`` grid via
     the profile's ``_grid``; the whitelist keeps int8-specific math off other layouts."""
     proxy_src = (ROOT / "vllm_ascend" / "fq" / "proxy.py").read_text(encoding="utf-8")
-    runtime_src = (ROOT / "vllm_ascend" / "fq" / "runtime.py").read_text(encoding="utf-8")
+    runtime_src = (ROOT / "vllm_ascend" / "fq" / "injection.py").read_text(encoding="utf-8")
     assert "_GRID_LAYOUTS" in proxy_src and "grid_effective" in proxy_src
     assert "int8_per_channel_rt" in proxy_src
     assert "def resolve_grid" in runtime_src

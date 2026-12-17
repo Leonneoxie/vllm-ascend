@@ -40,7 +40,7 @@ def inject_weights(model: Any, spec: dict[str, Any] | None = None) -> int:
     Returns the number of modules touched (0 means "nothing matched", which is a
     configuration error, not a success).
     """
-    from .runtime import inject_model
+    from .injection import inject_model
 
     spec = spec if spec is not None else spec_from_env()
     if not spec:
@@ -51,7 +51,7 @@ def inject_weights(model: Any, spec: dict[str, Any] | None = None) -> int:
 def wrap_forward(module: Any, spec: dict[str, Any], axis: str, *, prefix: str) -> None:
     """Activation axis: QDQ every forward, idempotent per module."""
     from .act import wrap_module
-    from .runtime import _codec_for
+    from .injection import _codec_for
 
     wrap_module(module, _codec_for(spec, axis, kind="act"), prefix, axis)
 

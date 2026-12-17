@@ -33,7 +33,7 @@ vllm-ascend/
 | `adapters/` | 模型适配描述：轴名、布局、hook 点 | 底座 |
 | `config.py` | `fq-config/1` 运行文档校验（未知键 / 不支持 target 在动权重前失败） | 底座 |
 | `trace.py` | 注入 trace + 统一 marker 通道（`FQ_MARK`） | 接线 |
-| `runtime.py` | 模型级注入：`inject_model` 遍历 + spec 解析助手 + 布局双坐标裁决（`resolve_injection_layout`） | 接线 |
+| `injection.py` | 模型级注入：`inject_model` 遍历 + spec 解析助手 + 布局双坐标裁决（`resolve_injection_layout`） | 接线 |
 | `postload.py` | post-load carrier 接缝：`carry` / `wrap_load_weights` / `install_for_worker`——宿主准备完成后只改数据 | 接线 |
 | `api.py` | 进程内 API：`inject_weights` / `wrap_forward` / `spec_from_env` | 接线 |
 | `compat.py` | vllm/vllm-ascend 版本兼容层（`resolve_hook` / `probe_module`） | 接线 |
