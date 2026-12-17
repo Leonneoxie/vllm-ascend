@@ -43,13 +43,21 @@ def record(prefix: str, axis: str | None, layout: str, codec: str, numel: int,
     ``grid`` is the int8 re-encode grid actually in effect (``"fresh"`` / ``"on_grid"``),
     or None when the layout carries no re-encode semantics (bf16 host, identity codec).
     """
-    _RECORDS[prefix] = {
-        "axis": axis,
-        "layout": layout,
-        "codec": codec,
-        "numel": int(numel),
-        "grid": grid,
-    }
+    prev = _RECORDS.get(prefix)
+    if prev is not None and prev.get("axis") == axis and prev.get("layout") == layout:
+        # a module may expose several weight/scale pairs (MoE w13 + w2): the same prefix is
+        # recorded once per pair, so the module's numel is the sum of its injected weights.
+        prev["numel"] = int(prev["numel"]) + int(numel)
+        prev["codec"] = codec
+        prev["grid"] = grid
+    else:
+        _RECORDS[prefix] = {
+            "axis": axis,
+            "layout": layout,
+            "codec": codec,
+            "numel": int(numel),
+            "grid": grid,
+        }
     is_act = prefix.endswith("#act") or layout == "act"
     _emit_mark("fq_act_hit" if is_act else "fq_weight_hit", prefix)
     if trace_path() is not None:

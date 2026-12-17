@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable
 
 import torch
@@ -112,6 +112,31 @@ def _pick(module: torch.nn.Module, layout: Layout):
             if isinstance(scale, torch.Tensor):
                 return weight, scale, wname, sname
     return None, None, None, None
+
+
+def _pick_pairs(module: torch.nn.Module, layout: Layout):
+    """Every ``(weight, scale, weight_name, scale_name)`` pair this module exposes.
+
+    A fused MoE expert module holds both ``w13_weight`` and ``w2_weight``. ``_pick`` returns only
+    the first pair, so the carrier used to inject w13 and silently leave w2 native; the caller
+    now injects every pair. Scales are matched by the ``<weight>_scale`` convention first.
+    """
+    pairs = []
+    for wname in layout.weight_params:
+        weight = getattr(module, wname, None)
+        if not isinstance(weight, torch.Tensor):
+            continue
+        if not layout.scale_params:
+            pairs.append((weight, None, wname, None))
+            continue
+        candidates = [wname + "_scale"]
+        candidates += [name for name in layout.scale_params if name not in candidates]
+        for sname in candidates:
+            scale = getattr(module, sname, None)
+            if isinstance(scale, torch.Tensor):
+                pairs.append((weight, scale, wname, sname))
+                break
+    return pairs
 
 
 def _to_nd(tensor: torch.Tensor) -> torch.Tensor:
@@ -301,7 +326,7 @@ def inject_weight(
     module: torch.nn.Module, codec: Any, layout: Any, prefix: str, axis: str | None = None,
     grid: str | None = None,
 ) -> bool:
-    """Decode -> QDQ -> encode one module in place. Returns True when it injected.
+    """Decode -> QDQ -> encode every weight/scale pair the module exposes, in place.
 
     ``grid`` declares the int8 re-encode semantics (work-34 M2): ``"fresh"`` derives a new
     symmetric grid, ``"on_grid"`` reuses the host calibration grid. ``None`` keeps each
@@ -330,6 +355,42 @@ def inject_weight(
             return _inject_segments(module, prefix, axis or prefix, planned, codec, block)
         logger.info("[fq] %s: fused %s -> one layout %s", prefix, segments.describe(planned), shared)
         layout = shared
+    lay = build_layout(layout)
+    if grid is not None and grid not in ("fresh", "on_grid"):
+        raise ValueError(f"[fq] {prefix}: grid must be 'fresh' or 'on_grid', got {grid!r}")
+    if grid is not None and lay.name not in _GRID_LAYOUTS:
+        raise ValueError(
+            f"[fq] {prefix}: grid is declared for layout {lay.name!r}, which has no int8 "
+            f"re-encode grid (legal layouts: {sorted(_GRID_LAYOUTS)}); remove the declaration")
+    pairs = _pick_pairs(module, lay)
+    if not pairs:
+        return _inject_weight_one(module, codec, lay, prefix, axis, grid)
+    injected = False
+    for _weight, _scale, wname, sname in pairs:
+        single = replace(lay, weight_params=(wname,), scale_params=(sname,) if sname else ())
+        injected = _inject_weight_one(module, codec, single, prefix, axis, grid) or injected
+    return injected
+
+
+def _inject_weight_one(
+    module: torch.nn.Module, codec: Any, layout: Any, prefix: str, axis: str | None = None,
+    grid: str | None = None,
+) -> bool:
+    """Decode -> QDQ -> encode one (weight, scale) pair of a module (see inject_weight)."""
+    if segments.declares_segments(layout):
+        try:
+            planned = segments.segment_rows(module, layout)
+        except ValueError as exc:
+            _mark(f"segment-plan-failed {prefix}: {exc}")
+            logger.warning("[fq] %s: fused segments unusable (%s); leaving it native", prefix, exc)
+            return False
+        shared = segments.single_layout(planned)
+        if shared is None:
+            # different hosts per part: quantise them one by one (never one codec for all)
+            block = int(getattr(module, "block_size", 0) or 0)
+            return _inject_segments(module, prefix, axis or prefix, planned, codec, block)
+        logger.info("[fq] %s: fused %s -> one layout %s", prefix, segments.describe(planned), shared)
+        layout = shared
     global _FQ_INJECTED_COUNT
     if _limit_reached():
         return False
@@ -342,7 +403,7 @@ def inject_weight(
 
         trace.record(prefix, axis, layout, "identity", 0)
         return True
-    lay = build_layout(layout)
+    lay = layout if isinstance(layout, Layout) else build_layout(layout)
     if grid is not None and grid not in ("fresh", "on_grid"):
         raise ValueError(f"[fq] {prefix}: grid must be 'fresh' or 'on_grid', got {grid!r}")
     if grid is not None and lay.name not in _GRID_LAYOUTS:
