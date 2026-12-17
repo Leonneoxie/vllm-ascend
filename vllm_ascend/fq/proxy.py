@@ -555,6 +555,23 @@ def inject_weight(
         )
         _skip_file(prefix, f"roundtrip rel={float(rel):.5f}")
 
+    if os.environ.get("FQ_DEBUG") == "1":
+        # H1 carrier observation: what the host had prepared (dtype/shape/device/contiguity)
+        # and what was stored after write-back. A "copy_ rejected" failure would raise above.
+        import sys as _sys
+
+        _w_now = getattr(module, wname, None)
+        _s_now = getattr(module, sname, None) if sname else None
+        print(
+            f"[fq] injected {prefix}: layout={lay.name} "
+            f"weight={tuple(weight.shape)} {weight.dtype} dev={weight.device} "
+            f"contig={weight.is_contiguous()} "
+            f"scale={None if scale is None else (tuple(scale.shape), str(scale.dtype))} "
+            f"stored_w={None if _w_now is None else (str(_w_now.dtype), tuple(_w_now.shape))} "
+            f"stored_s={None if _s_now is None else (str(_s_now.dtype), tuple(_s_now.shape))}",
+            file=_sys.stderr,
+            flush=True,
+        )
     module._fq_injected = True
     _FQ_INJECTED_COUNT += 1
     from . import trace
