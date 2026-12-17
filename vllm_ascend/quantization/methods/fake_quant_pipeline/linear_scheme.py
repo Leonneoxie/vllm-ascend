@@ -155,6 +155,17 @@ def _fq_mark(label: str, value: str) -> None:
     one line while still letting a real request add its own, which is what makes an
     ``after_ready`` observation trustworthy.
     """
+    try:
+        import torch as _torch
+        if _torch.compiler.is_compiling():
+            # Markers are eager-phase diagnostics: print + module-level dict mutation are
+            # not fullgraph-capturable (torch._dynamo.exc.Unsupported, gb0007). Under graph
+            # capture the whole apply is in-graph, so no eager segment exists to print from;
+            # activation execution is then evidenced by the gate and the load-time markers.
+            # Validated on 206 A3 rc2 (h3-noneager-rc2 arm 5: capture 28s FULL, gate 4/4).
+            return
+    except Exception:  # noqa: BLE001 - diagnostics must never break a compiled path
+        pass
     if not _FQ_MARK:
         return
     import sys as _sys
