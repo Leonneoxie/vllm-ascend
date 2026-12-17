@@ -427,17 +427,15 @@ def _parse_overrides(raw: Any, where: str) -> LayerOverrides:
     )
 
 
-HOST_MODES = ("bf16", "auto", "int8", "int8_replace", "compressed-tensors")
+HOST_MODES = ("bf16", "auto", "int8", "compressed-tensors")
 
 
 def _parse_host(raw: Any) -> str:
-    """Resolve the host key (auto|bf16|int8|int8_replace|compressed-tensors).
+    """Resolve the host key (auto|bf16|int8|compressed-tensors).
 
     No ``inject.mode`` alias: ``int8`` is insert (native W8A8 kernel keeps running and
-    the target QDQ is inserted before it) while ``int8_replace`` decodes the checkpoint
-    to bf16 and computes with the target QDQ only (the native INT8 quantiser/kernel is
-    replaced).  The key names the storage/quantisation route, so there is no second
-    knob that could disagree with it.
+    the target QDQ is inserted before it).  The key names the storage/quantisation
+    route, so there is no second knob that could disagree with it.
     """
     host = "auto" if raw is None else raw
     if not isinstance(host, str) or host not in HOST_MODES:

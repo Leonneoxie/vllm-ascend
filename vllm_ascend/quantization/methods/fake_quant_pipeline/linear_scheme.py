@@ -49,7 +49,6 @@ from vllm_ascend.fq.pipeline import (
 from vllm_ascend.fq.host import (
     IdentityHostProfile,
     Int8DynamicHostProfile,
-    Int8ReplaceHostProfile,
 )
 from vllm_ascend.fq.sidecar import (
     SidecarSpec,
@@ -262,9 +261,6 @@ class FakeQuantPipelineLinearScheme(AscendLinearScheme):
             # "int8" is the family name a `hosts` block can write; the config refines it to
             # one of the two concrete names from the checkpoint before we get here.
             self.host_profile = Int8DynamicHostProfile(
-                grid=self.layer_spec.grid if self.layer_spec is not None else None)
-        elif host == "int8_replace":
-            self.host_profile = Int8ReplaceHostProfile(
                 grid=self.layer_spec.grid if self.layer_spec is not None else None)
         elif host == "int8_static":
             from vllm_ascend.fq.host import Int8StaticHostProfile
