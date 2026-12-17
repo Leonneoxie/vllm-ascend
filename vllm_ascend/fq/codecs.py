@@ -247,6 +247,11 @@ def decode_int8_per_channel_rt(weight: torch.Tensor, scale: torch.Tensor,
                                block: int = 1) -> torch.Tensor:
     """Post-prepare (runtime) int8 layout: ``weight`` is ``[in, out]``, ``scale`` is ``[out]``.
 
+    Shape source: measured, not assumed - 206 A3 rc2 FQ_DUMP post-prepare probe on
+    Qwen3.6-27B-w8a8 ``mlp.down_proj`` (evidence: ``qwen36-27b-rc2-carrier-int4``). The host
+    transposes the weight and flattens the scale during prepare; do not "fix" these shapes
+    from checkpoint intuition.
+
     Identical algebra to :func:`decode_int8_per_channel`, but the broadcast axis is the last one
     because the host has already transposed the weight and flattened the scale.
     """
