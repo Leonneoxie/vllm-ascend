@@ -373,10 +373,27 @@ class FakeQuantPipelineConfig(QuantizationConfig):
 
             host = _check_host_supported(self.host_for(prefix), prefix)
             if host == "int8_replace":
-                raise NotImplementedError(
-                    f"[fake_quant_pipeline] {prefix}: host='int8_replace' is linear-only in this "
-                    "version; MoE replace needs a bf16 grouped-matmul path (use host='int8' for "
-                    "MoE insert, which keeps the native int8 GMMs)."
+                # Replace semantics for a W8A8 MoE checkpoint: decode each expert's int8
+                # weight+scale -> target weight QDQ, replace the stored INT8 parameters with
+                # bf16 runtime weights, and run the plain float MoE path with target act QDQ
+                # at both boundaries (native int8 GMM kernels are not called).
+                from vllm_ascend.quantization.methods.fake_quant_pipeline.moe_replace_scheme import (
+                    FakeQuantPipelineMoEReplaceScheme,
+                )
+
+                logger.debug(
+                    "[fake_quant_pipeline] MoE layer %s host=int8_replace -> %s",
+                    prefix,
+                    spec.describe(),
+                )
+                return AscendFusedMoEMethod(
+                    FakeQuantPipelineMoEReplaceScheme(
+                        layer_spec=spec,
+                        tp_size=self.tp_size,
+                        sidecar=self.pipeline.sidecar,
+                    ),
+                    layer.moe_config,
+                    tid2eid,
                 )
             if host == "compressed-tensors":
                 # Insert semantics on top of the checkpoint's own compressed-tensors MoE
