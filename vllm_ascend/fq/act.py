@@ -148,6 +148,12 @@ def wrap_model(model: torch.nn.Module, spec: dict[str, Any], axes: dict[str, Any
         logger.info(
             "[fq] %d matching module(s) are not operators and were left alone (their inputs are "
             "quantised at the operator that consumes them)", skipped)
+    import os
+    import sys
+
+    if os.environ.get("FQ_DEBUG") == "1":
+        print(f"[fq] activation wrap: wrapped={wrapped} skipped={skipped} axes={sorted(act_axes)}",
+              file=sys.stderr, flush=True)
     return wrapped
 
 
