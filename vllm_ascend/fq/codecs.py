@@ -25,6 +25,9 @@ MXFP4_LUT = torch.tensor(
     [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
     dtype=torch.float32,
 )
+# Midpoints between consecutive |E2M1| values: the nearest-code boundaries of
+# ``(value - MXFP4_LUT).abs().argmin(-1)`` (ties go to the lower code).
+_MXFP4_THRESHOLDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 
 
 # -- e8m0 -------------------------------------------------------------------
@@ -191,9 +194,20 @@ def unpack_fp4(packed: torch.Tensor) -> torch.Tensor:
 
 
 def pack_fp4(values: torch.Tensor) -> torch.Tensor:
-    """float32 values -> int8-packed fp4 (low nibble first)."""
-    lut = MXFP4_LUT.to(values.device)
-    codes = (values.unsqueeze(-1) - lut).abs().argmin(dim=-1).to(torch.uint8)
+    """float32 values -> int8-packed fp4 (low nibble first).
+
+    Nearest-E2M1 boundaries are applied directly. The former 16-way LUT ``argmin``
+    materialised ``values[..., None] - LUT`` (16x the tensor) and dominated
+    ``encode_mxfp4_packed``: 41.7 s of 47.5 s for 377M elements on the 39 host CPU.
+    Ties resolve to the lower code, exactly like ``argmin`` (``3.0`` is between
+    ``2.0`` and ``4.0``; ``0.25`` picks code 0, not 1).
+    """
+    magnitude = values.abs()
+    codes = torch.zeros_like(magnitude, dtype=torch.uint8)
+    for threshold in _MXFP4_THRESHOLDS:
+        codes = codes + (magnitude > threshold).to(torch.uint8)
+    negative = (values < 0) & (codes > 0)
+    codes = codes + negative.to(torch.uint8) * 8
     # Same reason as unpack_fp4: split by shape, never by strided index.
     pairs = codes.reshape(*codes.shape[:-1], codes.shape[-1] // 2, 2)
     packed = (pairs[..., 0] | (pairs[..., 1] << 4)).to(torch.uint8)
