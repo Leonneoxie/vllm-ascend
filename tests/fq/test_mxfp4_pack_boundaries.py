@@ -50,3 +50,16 @@ def test_random_values_match_argmin():
     generator = torch.Generator().manual_seed(7)
     values = torch.randn(4096, 512, generator=generator) * 3.0
     assert torch.equal(codecs.pack_fp4(values.clone()), _lut_argmin(values))
+
+
+def test_extreme_magnitudes_clamp_to_max_code_not_argmin_tie():
+    # Beyond the float32 resolution of ``(value - LUT).abs()``, every LUT distance is
+    # identical and the reference argmin ties to code 0 - a silently wrong encode that
+    # the threshold form must NOT inherit (the exhaustive audit of e2551a5be found this
+    # as the single behavioural difference: +-1e30 -> old code 0, new (correct) code 7).
+    # Pinned here as intended clamp-to-max semantics, not as argmin parity.
+    values = _pairs(torch.tensor([1e30, -1e30, 3.4e38, -3.4e38, 5.99e4, -7.0, 7.0, 0.0]))
+    unpacked = codecs.unpack_fp4(codecs.pack_fp4(values.clone())).flatten()
+    expect = torch.tensor([6.0, -6.0, 6.0, -6.0, 6.0, -6.0, 6.0, 0.0])
+    assert torch.equal(unpacked, expect)
+
