@@ -76,3 +76,22 @@ def test_draft_attention_names_never_matched(axis_for):
     which is why draft layers ran half-native half-injected - worse than either extreme."""
     for layer in (40, 41, 42):
         assert axis_for(f"language_model.model.layers.{layer}.self_attn.q_proj", SPEC_EXCLUDE) is None
+
+
+# derive_spec (agent 9be6289) emits dot-suffixed per-layer patterns instead of the
+# digit-class form above; both styles must behave identically through the runtime
+# matcher, because spec exclude is the layer that actually guards V4.1: its checkpoint
+# names draft modules mtp.0.* (never layers.40.*), so only the runtime-name exclude
+# fired by the injected spec protects the draft layers.
+DERIVED_EXCLUDE = SPEC_EXCLUDE + ("layers.40.", "layers.41.", "layers.42.")
+
+
+@pytest.mark.parametrize("layer", [40, 41, 42])
+def test_derived_dot_patterns_exclude_draft_layers(axis_for, layer):
+    assert axis_for(_experts(layer), DERIVED_EXCLUDE) is None
+
+
+@pytest.mark.parametrize("layer", [0, 4, 14, 24, 34, 39])
+def test_derived_dot_patterns_spare_main_layers(axis_for, layer):
+    """The trailing dot is what keeps layers.4. away from layers.40. patterns."""
+    assert axis_for(_experts(layer), DERIVED_EXCLUDE) == "moe_experts"
