@@ -581,7 +581,15 @@ def _inject_weight_one(
             raise RuntimeError(
                 f"[fq] {prefix}: re-encoded shape {tuple(requant.shape)} != {tuple(weight.shape)}"
             )
-        scale_value = new_scale.reshape(scale.shape).to(scale.dtype)
+        if new_scale.dtype == torch.float8_e8m0fnu and scale.dtype == torch.uint8:
+            # The host stores the E8M0 *bytes* (uint8). A numeric cast of the e8m0 float to
+            # uint8 turns every 2**e into 0/1/2/4... (2**-7 -> 0) and silently zeroes the
+            # scale - which is exactly what broke the V4.1 attn/shared mxfp8_in injection.
+            scale_value = new_scale.reshape(scale.shape).contiguous().view(torch.uint8)
+        elif new_scale.dtype == torch.uint8 and scale.dtype == torch.float8_e8m0fnu:
+            scale_value = new_scale.reshape(scale.shape).contiguous().view(torch.float8_e8m0fnu)
+        else:
+            scale_value = new_scale.reshape(scale.shape).to(scale.dtype)
         scale_fp32 = None
         if lay.name == "int8_per_channel_rt":
             if not torch.isfinite(scale_value).all() or not (scale_value > 0).all():
