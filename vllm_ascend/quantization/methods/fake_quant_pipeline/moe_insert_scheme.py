@@ -65,7 +65,7 @@ class FakeQuantPipelineMoEInsertScheme(FakeQuantPipelineMoEScheme):
 
     quant_type: QuantType = QuantType.W8A8
     act_quant_type: torch.dtype | None = torch.int8
-    supports_eplb = False
+    supports_eplb = True
     fused_activations = frozenset()
 
     def __init__(
@@ -102,6 +102,9 @@ class FakeQuantPipelineMoEInsertScheme(FakeQuantPipelineMoEScheme):
         return self.base.get_dynamic_quant_param(
             num_experts, intermediate_size_per_partition, hidden_sizes, params_dtype
         )
+
+    def get_eplb_weight_views(self, layer: torch.nn.Module) -> list[torch.Tensor]:
+        return self.base.get_eplb_weight_views(layer)
 
     # ------------------------------------------------------------------
     # weight: decode -> one target QDQ -> int8 re-encode, per expert
