@@ -184,6 +184,16 @@ def _cpu(tensor: torch.Tensor | None) -> torch.Tensor | None:
         return _to_nd(tensor).to("cpu")
 
 
+#: Layouts whose write-back MUST preserve the on-device NPU format (fail loud instead of
+#: falling back to ND). int8_per_channel_rt: the native kernel reads the NZ layout directly.
+#: mxfp4_packed_in: 950 cannot invert FRACTAL_NZ_C0_16 (work-37/38 triple evidence), so a
+#: silent ND fallback there is corruption, and the layout has no deployed users yet (V4.1
+#: experts inject pre-process via the 2-D mxfp4_packed). Deliberately NOT mxfp8_in: the
+#: V4.1 full-model fast20 20/20 parity was achieved through its current fallback-capable
+#: path - tightening it would put a verified-working route at risk for no evidence of harm.
+_STRICT_FORMAT_LAYOUTS = frozenset({"int8_per_channel_rt", "mxfp4_packed_in"})
+
+
 def _write_back(
     module: torch.nn.Module, name: str | None, old: torch.Tensor, new_cpu: torch.Tensor,
     *, strict_format: bool = False,
@@ -211,9 +221,16 @@ def _write_back(
                 value = torch_npu.npu_format_cast(value.contiguous(), want)
             if strict_format and int(torch_npu.get_npu_format(value)) != want:
                 raise RuntimeError("fake-quant write-back did not preserve NPU format")
-        except Exception:  # noqa: BLE001 - legacy layouts allow an ND fallback
+        except Exception as exc:  # noqa: BLE001 - legacy layouts allow an ND fallback
             if strict_format:
                 raise
+            # The ND fallback is legal for some layouts (V4.1 mxfp8_in passes fast20 20/20
+            # through it) but silent corruption for others - never swallow it wordlessly.
+            logger.warning(
+                "[fq] write-back NPU format cast to %s failed for %s (%s: %s); falling back to ND",
+                locals().get('want', '?'), name or type(module).__name__,
+                type(exc).__name__, str(exc)[:120],
+            )
     try:
         old.data.copy_(value)
         return
@@ -601,7 +618,7 @@ def _inject_weight_one(
                 or scale_fp32.dtype != torch.float32
             ):
                 raise ValueError(f"[fq] {prefix}: malformed native FP32 scale mirror")
-        strict_format = lay.name == "int8_per_channel_rt"
+        strict_format = lay.name in _STRICT_FORMAT_LAYOUTS
         _write_back(module, wname, weight, requant, strict_format=strict_format)
         _write_back(module, sname, scale, scale_value, strict_format=strict_format)
         if scale_fp32 is not None:
