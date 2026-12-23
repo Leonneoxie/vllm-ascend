@@ -44,6 +44,7 @@ from .base import (
     WeightSwitchRepeatSpec,
     WeightSwitchState,
 )
+from .fake_quant_pipeline import FakeQuantPipelineLinearScheme, FakeQuantPipelineMoEScheme
 from .kv_cache import AscendFAQuantAttentionMethod
 from .registry import get_scheme_class, register_scheme
 from .w4a4 import (
@@ -130,4 +131,6 @@ __all__ = [
     "AscendW4A8MXFPDSDynamicFusedMoEMethod",
     "AscendFp8BlockLinearMethod",
     "AscendFp8BlockFusedMoEMethod",
+    "FakeQuantPipelineLinearScheme",
+    "FakeQuantPipelineMoEScheme",
 ]

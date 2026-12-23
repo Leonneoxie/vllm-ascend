@@ -1,0 +1,90 @@
+"""MXFP4/MXFP8 codec, ported verbatim from AMCT.
+
+Source: ``amct_pytorch/quantization/dtypes/fp_impl.py`` (shared_exponents,
+round_to_decimal, round_ste, quantize_elewise) and ``dtypes/mxfp.py``
+(per-bit format parameters and the quant()->dequant() flow).
+
+The MX element encoding itself (E2M1/E4M3 mantissa rounding) is expressed by
+the AMCT primitives below, which are bit-exact by construction; the deployed
+``deploy()``/pack paths are intentionally not ported (we only insert errors).
+"""
+
+from __future__ import annotations
+
+import torch
+
+from .registry import DTYPE_REGISTRY
+from .base import Codec
+
+FP32_EXPONENT_BIAS = 127
+FP32_MIN_NORMAL = 2 ** (-FP32_EXPONENT_BIAS + 1)
+
+# amct_pytorch/quantization/dtypes/mxfp.py::_get_format_params
+_FORMAT_PARAMS = {
+    8: dict(ebits=4, mbits=5, emax=8, max_norm=448.0, shift_val=8, min_exp=-6),
+    4: dict(ebits=2, mbits=3, emax=2, max_norm=6.0, shift_val=2, min_exp=0),
+}
+DEFAULT_BLOCK_SIZE = 32
+
+
+def round_to_decimal(x: torch.Tensor) -> torch.Tensor:
+    exponent = torch.floor(torch.log2(x))
+    mantissa = x / (2**exponent)
+    exponent = torch.where(mantissa > 1.75, exponent + 1, exponent)
+    return exponent
+
+
+def shared_exponents(x: torch.Tensor, emax: int) -> torch.Tensor:
+    shared_exp, _ = torch.max(torch.abs(x), dim=-1, keepdim=True)
+    shared_exp = shared_exp + FP32_MIN_NORMAL * (shared_exp == 0).type(shared_exp.dtype)
+    shared_exp = round_to_decimal(shared_exp)
+    shared_exp = shared_exp - emax
+    shared_exp = shared_exp.clamp(min=-127, max=1e10)
+    return shared_exp
+
+
+def round_ste(x: torch.Tensor) -> torch.Tensor:
+    rounded = torch.sign(x) * torch.floor(torch.abs(x) + 0.5)
+    return (rounded - x).detach() + x
+
+
+def quantize_elewise(
+    x: torch.Tensor, min_exp: int, max_norm: float, shift_val: int, v: torch.Tensor | float = 0.0
+) -> torch.Tensor:
+    private_exp = torch.floor(torch.log2(torch.abs(x) + (x == 0).type(x.dtype)))
+    private_exp = 2 ** (private_exp.clip(min=min_exp))
+    x = x / private_exp * shift_val
+    x = round_ste(x + v)
+    x = x / shift_val * private_exp
+    x = torch.clamp(x, min=-max_norm, max=max_norm)
+    return x
+
+
+@DTYPE_REGISTRY.register("mxfp")
+class MxCodec(Codec):
+    family = "mxfp"
+    kind = "block_float"
+    supported_bits = (4, 8, 16)
+
+    def __init__(self, bits: int = 8, is_act: bool = False, *args, block_size: int | None = None, scale_dtype: str = "fp32"):
+        # AMCT's QuantDequantMx ignores constructor positionals and hardcodes
+        # block_size=32; mirror that so callers passing (bits, is_act, 128, ...)
+        # do not silently change the MX block.
+        super().__init__(bits, is_act, block_size or DEFAULT_BLOCK_SIZE, scale_dtype)
+
+    def _inject(self, x: torch.Tensor, v: torch.Tensor | float) -> torch.Tensor:
+        params = _FORMAT_PARAMS[self.bits]
+        if x.shape[-1] % self.block_size:
+            raise ValueError(
+                f"MX block {self.block_size} must divide the last dim, got {x.shape[-1]}."
+            )
+        dtype = x.dtype
+        work = x.float() if dtype == torch.float16 else x
+        blocked = work.unflatten(-1, (-1, self.block_size))
+        e8m0 = shared_exponents(blocked, params["emax"])
+        scaled = blocked / (2.0**e8m0)
+        elems = quantize_elewise(
+            scaled, params["min_exp"], params["max_norm"], params["shift_val"], v=v
+        )
+        return ((2.0**e8m0) * elems).flatten(-2, -1).to(dtype)
+

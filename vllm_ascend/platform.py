@@ -45,6 +45,7 @@ from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     COMPILATION_PASS_KEY,
     COMPRESSED_TENSORS_METHOD,
+    FAKE_QUANT_PIPELINE_METHOD,
     FP8_METHOD,
     dsv4_skips_indexer_topk,
     get_dsv4_compress_ratio,
@@ -106,6 +107,7 @@ class NPUPlatform(Platform):
         ASCEND_QUANTIZATION_METHOD,
         COMPRESSED_TENSORS_METHOD,
         FP8_METHOD,
+        FAKE_QUANT_PIPELINE_METHOD,
         "deepseek_v4_fp8",
         "modelopt_mxfp8",
         "mxfp8",
@@ -325,8 +327,9 @@ class NPUPlatform(Platform):
         if parser is not None:
             quant_action = parser._option_string_actions.get("--quantization")
             if quant_action and hasattr(quant_action, "choices") and quant_action.choices:
-                if ASCEND_QUANTIZATION_METHOD not in quant_action.choices:
-                    quant_action.choices.append(ASCEND_QUANTIZATION_METHOD)
+                for method in (ASCEND_QUANTIZATION_METHOD, FAKE_QUANT_PIPELINE_METHOD):
+                    if method not in quant_action.choices:
+                        quant_action.choices.append(method)
             # Same pattern for --kv-cache-dtype: the argparse choices were
             # built from the upstream CacheDType Literal before this patch
             # widened it, so append the Ascend-only dtypes here.
