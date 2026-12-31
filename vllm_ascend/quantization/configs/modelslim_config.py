@@ -354,7 +354,38 @@ def create_scheme_for_layer(
     raise NotImplementedError(err_msg % (quant_type, layer_type))
 
 
+#: Set ``FQ_PIPELINE_FILE=<pipeline.json>`` to activate the fake-quant pipeline on top of
+#: ModelSlim products without editing config.json. This and the embedded configuration
+#: are mutually exclusive; if neither is present, native ModelSlim dispatch is used.
+_FQ_CONFIG_CACHE: dict[str, object] = {}
+_FQ_ANNOUNCED = False
+
+
+def _fq_pipeline_from_env():
+    """Return the fake-quant config when activated, else ``None`` (upstream behaviour)."""
+    import os
+
+    global _FQ_ANNOUNCED
+    path = os.environ.get("FQ_PIPELINE_FILE")
+    if not path:
+        return None
+    config = _FQ_CONFIG_CACHE.get(path)
+    if config is None:
+        from .fake_quant_pipeline_config import FakeQuantPipelineConfig
+
+        config = FakeQuantPipelineConfig.from_config_file(path)
+        _FQ_CONFIG_CACHE[path] = config
+        if not _FQ_ANNOUNCED:
+            _FQ_ANNOUNCED = True
+            import logging
+
+            logging.getLogger(__name__).info("[fq] activated pipeline %s (host=%s)", path,
+                                             getattr(config, "host", "?"))
+    return config
+
 @register_quantization_config(ASCEND_QUANTIZATION_METHOD)
+
+
 class AscendModelSlimConfig(QuantizationConfig):
     """Config class for Ascend ModelSlim quantization.
 
@@ -657,16 +688,46 @@ class AscendModelSlimConfig(QuantizationConfig):
             if shard_names:
                 self.packed_modules_mapping["experts"] = [f"experts.0.{name}" for name in sorted(shard_names)]
 
+    def _get_fake_quant_pipeline_config(self):
+        """Return the fake-quant pipeline config when config.json carries one.
+
+        The version-decoupled pipeline is selected by the presence of a
+        ``quant_pipeline`` block (in ``quantization_config`` or at the top level
+        of the HF config), independently of the modelslim quantization
+        description. Cached: the check runs once per model.
+        """
+        if not hasattr(self, "_fake_quant_pipeline_config"):
+            from vllm_ascend.fq.pipeline import quant_pipeline_from_hf_config
+            from .fake_quant_pipeline_config import FakeQuantPipelineConfig
+
+            raw = quant_pipeline_from_hf_config(get_current_vllm_config().model_config.hf_config)
+            self._fake_quant_pipeline_config = FakeQuantPipelineConfig(raw) if raw is not None else None
+        return self._fake_quant_pipeline_config
+
     def get_quant_method(self, layer: torch.nn.Module, prefix: str, tid2eid=None) -> Optional["QuantizeMethodBase"]:
+        embedded = self._get_fake_quant_pipeline_config()
+        if embedded is not None and os.environ.get("FQ_PIPELINE_FILE"):
+            raise ValueError(
+                "[fake_quant_pipeline] FQ_PIPELINE_FILE and embedded quant_pipeline "
+                "are mutually exclusive; choose one activation source."
+            )
+        fq_config = embedded if embedded is not None else _fq_pipeline_from_env()
+        vllm_config = get_current_vllm_config()
+        model_type = vllm_config.model_config.hf_config.model_type
+        self._update_packed_modules_mapping(model_type)
+        if fq_config is not None:
+            # A nested pipeline needs the same packed projection mapping as ModelSlim.
+            fq_config.packed_modules_mapping = self.packed_modules_mapping
+            fq_method = fq_config.get_quant_method(layer, prefix, tid2eid)
+            # No injection means preserve the checkpoint's native method and loader.
+            if fq_method is not None and "Unquantized" not in type(fq_method).__name__:
+                return fq_method
         from ..method_adapters import (
             AscendEmbeddingMethod,
             AscendFusedMoEMethod,
             AscendKVCacheMethod,
             AscendLinearMethod,
         )
-
-        vllm_config = get_current_vllm_config()
-        model_type = vllm_config.model_config.hf_config.model_type
 
         if model_type in ["minimax", "minimax_m2"]:
             # Adapt to Minimax architecture: update layer names to MoE convention
@@ -683,7 +744,6 @@ class AscendModelSlimConfig(QuantizationConfig):
             # Adapt to bailing_hybrid architecture: update layer names to MoE convention
             prefix = prefix.replace("linear_attn", "attention")
             prefix = prefix.replace("self_attn", "attention")
-        self._update_packed_modules_mapping(model_type)
         runtime_prefix = prefix
         prefix = self.quant_prefix_mapper(model_type, prefix)
 
