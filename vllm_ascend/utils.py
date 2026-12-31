@@ -1453,6 +1453,10 @@ MINIMAX_M3_FP8_KV_CACHE_BLOCK_SIZE = 64
 # present; it is not the switch.
 C8_MXFP_KV_CACHE_DTYPE = "mxfp8"
 
+def bf16_qfa_enabled() -> bool:
+    """True when VLLM_ASCEND_BF16_QFA opts an unquantized model into the QFA path."""
+    return bool(envs_ascend.VLLM_ASCEND_BF16_QFA)
+
 
 def is_c8_mxfp_kv_quant(vllm_config: VllmConfig) -> bool:
     # Tolerate partially constructed configs (e.g. SimpleNamespace in tests):

@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch_npu
 from vllm.config import VllmConfig
+from vllm.logger import logger
 from vllm.v1.attention.backend import (  # type: ignore
     AttentionCGSupport,
     AttentionLayer,
@@ -43,6 +44,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
     AscendMetadata,
 )
+import vllm_ascend.envs as envs_ascend
 from vllm_ascend.attention.utils import enable_dcp, enable_pcp, notify_kv_cache_written
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     record_attention_compute_start,
@@ -325,6 +327,37 @@ def fill_mxfp_v_scale_cache(value_scale: torch.Tensor, value_scale_cache: torch.
     value_scale_cache.copy_(value_scale.view(num_kv_heads, v_dim_frags, 1, v_dim_frag_size, 1))
 
 
+def ensure_bf16_v_cache_scale(layer: torch.nn.Module) -> None:
+    """Give a non-quantized layer the neutral V-cache scale the QFA path expects.
+
+    A ModelSlim checkpoint ships a static per-channel E8M0 scale for V. A BF16
+    checkpoint has none, so use the neutral byte 127 (exponent 0 -> scale 1.0):
+    V is then quantized with unit scaling, mirroring the dynamically derived
+    K scales, and the only loss is FP8 rounding of V itself.
+    """
+    if getattr(layer, "v_cache_scale_float_reciprocal", None) is not None:
+        return
+    numel = layer.num_kv_heads * layer.head_size_v
+    device = None
+    for proj_name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+        weight = getattr(getattr(layer, proj_name, None), "weight", None)
+        if weight is not None:
+            device = weight.device
+            dtype = weight.dtype
+            break
+    else:
+        device = torch.device("npu")
+        dtype = torch.bfloat16
+    layer.v_cache_scale = torch.nn.Parameter(
+        torch.full((numel,), 127, dtype=torch.uint8, device=device),
+        requires_grad=False,
+    )
+    layer.v_cache_scale_float_reciprocal = torch.nn.Parameter(
+        torch.ones(numel, dtype=dtype, device=device),
+        requires_grad=False,
+    )
+
+
 def mxfp_k_scale_slot_index(
     slot_mapping: torch.Tensor,
     block_size: int,
@@ -447,7 +480,17 @@ class AscendC8MXFPMetadataBuilder(AscendAttentionMetadataBuilder):
         return AttentionCGSupport.ALWAYS
 
 
-QFA_QUANT_MODE_MXFP8 = 1
+def qfa_quant_mode() -> int:
+    """Quant mode for the QFA operators from VLLM_ASCEND_QFA_QUANT_MODE.
+
+    1 (default) = MxFP8 + softmax FP32; 3 = MxFP8 + softmax FP16 delivery.
+    """
+    raw = str(envs_ascend.VLLM_ASCEND_QFA_QUANT_MODE).strip()
+    if raw == "3":
+        return 3
+    if raw in ("", "1"):
+        return 1
+    raise ValueError(f"Unsupported VLLM_ASCEND_QFA_QUANT_MODE={raw!r}; expected 1 or 3.")
 QFA_MASK_MODE_NO_MASK = 0
 QFA_MASK_MODE_CAUSAL = 3
 QFA_LAYOUT_TND = "TND"
@@ -584,6 +627,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             max_seqlen_q,
             mask_mode,
             layout_q_descale,
+            qfa_quant_mode(),
         )
         metadata = cache.get(plan_key)
         if metadata is None:
@@ -596,7 +640,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                 self.num_heads,
                 self.num_kv_heads,
                 self.head_size,
-                QFA_QUANT_MODE_MXFP8,
+                qfa_quant_mode(),
                 cu_seqlens_q=cu_seqlens_q,
                 cu_seqlens_kv=None,
                 seqused_q=None,
@@ -636,6 +680,9 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         The decision reads the query shape, not the scheduler state, so MTP
         verify steps take the decode layout too.
         """
+        # Mode 3 deliveries only accept the TND q descale template.
+        if qfa_quant_mode() == 3:
+            return query_scale, QFA_LAYOUT_TND
         # Head counts that do not split into whole kv-head groups (possible
         # on MTP draft layers) cannot be reshaped; keep TND instead.
         if self.num_kv_heads == 0 or query_scale.shape[1] % self.num_kv_heads != 0:
@@ -693,7 +740,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             query_scale,
             key_scale,
             value_scale,
-            QFA_QUANT_MODE_MXFP8,
+            qfa_quant_mode(),
             block_table=attn_metadata.block_tables,
             p_scale=None,
             cu_seqlens_q=cu_seqlens_q,
@@ -895,6 +942,14 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             )
 
         record_attention_compute_start()
+
+        # Coverage: one line per layer, opt-in via VLLM_ASCEND_ATTN_DEBUG=1.
+        if envs_ascend.VLLM_ASCEND_ATTN_DEBUG and not getattr(self, "_dispatch_logged", False):
+            self._dispatch_logged = True
+            logger.info("[attn-dispatch] backend=qfa layer=%s", layer.layer_name)
+
+        # BF16 opt-in path: no ModelSlim recipe created the V scale parameter.
+        ensure_bf16_v_cache_scale(layer)
 
         query_mxfp8, query_scale = torch_npu.npu_dynamic_mx_quant(
             query[: attn_metadata.num_actual_tokens],

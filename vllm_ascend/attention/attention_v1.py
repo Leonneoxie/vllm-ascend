@@ -230,6 +230,9 @@ class AscendMetadata:
     # for. Only used on the eager path -- graph capture bypasses the cache so
     # the metadata op executes inside the captured region.
     qfa_metadata_cache: dict = field(default_factory=dict)
+    # Per-step scratch for the ops-transformer FA backend (lengths + metadata
+    # plan), the same lifetime contract as qfa_metadata_cache.
+    fa_metadata_cache: dict = field(default_factory=dict)
     pcp_local_num_input_tokens: int | None = None
 
 

@@ -87,6 +87,33 @@ env_variables: dict[str, Callable[[], Any]] = {
     # (safe for Ascend 910B/A3). Set to a positive value to override when
     # auto-detection is unavailable or for debugging UB overflow issues.
     "VLLM_ASCEND_ROPE_UB_SIZE_KB": lambda: int(os.getenv("VLLM_ASCEND_ROPE_UB_SIZE_KB") or 0),
+    # Opt-in: let an unquantized (BF16) checkpoint use the C8-MXFP (QFA) KV
+    # cache path. The QFA kernel derives Q/K scales at runtime, so only the
+    # mxfp8 paged cache and a static V scale are needed; without a ModelSlim
+    # checkpoint the neutral E8M0 value (127, exponent 0 -> scale 1.0) is used.
+    # Default: 0 (disabled). Valid values: 0 or 1. Not sensitive.
+    "VLLM_ASCEND_BF16_QFA": lambda: bool(int(os.getenv("VLLM_ASCEND_BF16_QFA", "0"))),
+    # Attention backend override for dense causal attention on A5. Empty (the
+    # default) keeps the standard FIA backend; "OPS_FA" routes attention to
+    # cann_ops_transformer.ops.flash_attn (TND q/out, PA_BBND paged KV, int8
+    # causal mask). Case-insensitive; unknown values are ignored. Not sensitive.
+    "VLLM_ASCEND_ATTN_BACKEND": lambda: os.getenv("VLLM_ASCEND_ATTN_BACKEND", ""),
+    # Log one line per attention layer the first time a backend handles it, so
+    # dispatch coverage can be checked from the server log without a profiler
+    # (tools/check_attn_dispatch_log.py). Not sensitive.
+    "VLLM_ASCEND_ATTN_DEBUG": lambda: bool(int(os.getenv("VLLM_ASCEND_ATTN_DEBUG", "0"))),
+
+    # QFA query-descaled layout. "auto" (default) follows the operator's
+    # G*Q_S <= 80 heuristic: N2TGD for decode/MTP verify, TND for prefill.
+    # "tnd" always uses TND (Q_T, Q_N, D//64, 2), which is also the fallback
+    # when the operator only ships the prefill template; "n2tgd" forces the
+    # decode layout where whole GQA groups exist. Case-insensitive; unknown
+    # values behave like "auto". Not sensitive.
+    # QFA quant mode passed to quant_flash_attn_metadata / quant_flash_attn.
+    # Default "1" = MxFP8 + softmax FP32. "3" = MxFP8 + softmax FP16 delivery.
+    # In mode 3 the q descale layout is always TND (no N2TGD template).
+    # Valid values: 1, 3. Not sensitive.
+    "VLLM_ASCEND_QFA_QUANT_MODE": lambda: os.getenv("VLLM_ASCEND_QFA_QUANT_MODE", "1"),
 }
 
 # end-env-vars-definition
