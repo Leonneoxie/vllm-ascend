@@ -1,10 +1,4 @@
-﻿"""Pure tensor ops shared by algorithm transforms.
-
-The two Hadamard helpers are verbatim ports of the validated branch's
-``vllm_ascend/quantization/fake_quant.py`` (see ``tools/_legacy/hadamard_ops.py``);
-``tests/test_legacy_parity.py`` asserts bit-for-bit equality, so any refactor of
-this file must keep that test green.
-"""
+"""Tensor operations for paired transforms."""
 
 from __future__ import annotations
 
@@ -14,12 +8,7 @@ import torch
 
 
 def inverse_fp32(matrix: torch.Tensor, *, transpose: bool = False) -> torch.Tensor:
-    """Verbatim port of the validated branch's ``_inverse_fp32`` (solve, not inv).
-
-    Transposes the *source* before solving, which is not bit-identical to
-    ``inv(matrix).T``; the parity test pins this behaviour.
-    """
-    # AMCT (producer) does inv(matrix).transpose(0, 1); match that path exactly.
+    """Invert in FP32, then transpose the inverse when requested."""
     result = torch.linalg.inv(matrix.to(torch.float32))
     return result.transpose(0, 1) if transpose else result
 

@@ -531,15 +531,18 @@ def _scale_to_float(scale: torch.Tensor) -> torch.Tensor:
     such a scale needs the decoded float, not the raw byte.
     """
     e8m0 = getattr(torch, "float8_e8m0fnu", None)
-    if e8m0 is not None and scale.dtype == e8m0:
-        raw = scale.contiguous().view(torch.uint8).to(torch.int32)
-        return torch.pow(2.0, (raw - 127).to(torch.float32))
-    if scale.dtype == torch.uint8:
-        # AMCT-deployed MX products store the E8M0 exponent as a **raw uint8 byte**
-        # (measured on DeepSeek-V4-Flash-MXFP8/MXFP4): same value = 2 ** (byte - 127).
-        return torch.pow(2.0, (scale.to(torch.int32) - 127).to(torch.float32))
+    if scale.dtype in (torch.uint8, e8m0):
+        from .codecs import decode_e8m0
+        return decode_e8m0(scale)
     return scale.to(torch.float32)
 
+
+
+def _checked_weight_scale(scale: torch.Tensor) -> torch.Tensor:
+    value = _scale_to_float(scale)
+    if scale.dtype in (torch.uint8, getattr(torch, "float8_e8m0fnu", None)) and not torch.isfinite(value).all():
+        raise ValueError("reserved E8M0 scale 0xff")
+    return value
 
 
 def _ceil_div(a: int, b: int) -> int:
@@ -703,7 +706,7 @@ class FP8BlockHostProfile(DelegatingHostProfile):
                 f"got {weight.dtype}."
             )
         _, scale = self._scale_tensor(layer)
-        expanded = self._expand(_scale_to_float(scale), weight.shape[0], weight.shape[1])
+        expanded = self._expand(_checked_weight_scale(scale), weight.shape[0], weight.shape[1])
         return (weight.to(torch.float32) * expanded).to(torch.bfloat16)
 
     def encode_weight(self, layer: torch.nn.Module, weight: torch.Tensor) -> None:
@@ -725,7 +728,7 @@ class FP8BlockHostProfile(DelegatingHostProfile):
             required = torch.pow(2.0, exponent)
         # An error injector must return the tensor to the SAME grid: keep the host's block
         # scale unless the injected values need a wider one (otherwise they would clip).
-        host_scale = _scale_to_float(scale).reshape(nbo, nbi)
+        host_scale = _checked_weight_scale(scale).reshape(nbo, nbi)
         fits = amax <= host_scale * FP8_E4M3_MAX
         scale_new = torch.where(fits, host_scale, required)
         quantised = (blocks / scale_new[:, None, :, None]).reshape(nbo * block, nbi * block)
@@ -823,7 +826,7 @@ class MXHostProfile(DelegatingHostProfile):
                 f"[fake_quant_pipeline] MX scale shape {tuple(scale.shape)} != expected {(out, blocks)} "
                 f"for weight {out}x{inp} with block {self.block}."
             )
-        expanded = _scale_to_float(scale).repeat_interleave(self.block, dim=1)
+        expanded = _checked_weight_scale(scale).repeat_interleave(self.block, dim=1)
         return expanded[:, :inp]
 
     def decode_weight(self, layer: torch.nn.Module) -> torch.Tensor:
@@ -856,7 +859,7 @@ class MXHostProfile(DelegatingHostProfile):
         required = torch.pow(2.0, torch.ceil(torch.log2(amax / self.max_value))).squeeze(-1)
         # The producer's scale is a power of two; bf16 rounding can make amax look one ULP
         # larger and would double the scale on ~every block. Only widen when values clip.
-        host_scale = _scale_to_float(self._scale_tensor(layer)[1])
+        host_scale = _checked_weight_scale(self._scale_tensor(layer)[1])
         fits = amax.squeeze(-1) <= host_scale * self.max_value
         new_scale = torch.where(fits, host_scale, required)
         quantised = (grouped / new_scale.unsqueeze(-1)).reshape(out, -1)[:, :inp]
@@ -930,7 +933,7 @@ class Int8GroupHostProfile(DelegatingHostProfile):
         out, inp = weight.shape
         group = self._group_of(layer, out, inp)
         _, scale = self._scale_tensor(layer)
-        expanded = _scale_to_float(scale).repeat_interleave(group, dim=1)
+        expanded = _checked_weight_scale(scale).repeat_interleave(group, dim=1)
         return (weight.to(torch.float32) * expanded[:, :inp]).to(torch.bfloat16)
 
     def encode_weight(self, layer: torch.nn.Module, weight: torch.Tensor) -> None:
@@ -942,7 +945,7 @@ class Int8GroupHostProfile(DelegatingHostProfile):
         low, high = values.amin(dim=-1), values.amax(dim=-1)
         # Reuse the host grid wherever it fits the signed int8 range: -128 fits at
         # scale 1, but +128 does not. Widen to a power of two only when needed.
-        host_scale = _scale_to_float(scale)
+        host_scale = _checked_weight_scale(scale)
         fits = (low >= -128.0 * host_scale) & (high <= 127.0 * host_scale)
         required = torch.maximum(high / 127.0, -low / 128.0).clamp_min(1e-12 / 128.0)
         new_scale = torch.where(fits, host_scale, torch.pow(2.0, torch.ceil(torch.log2(required))))

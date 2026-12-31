@@ -1,9 +1,9 @@
-"""INT fake-quant codec, ported verbatim from AMCT (amct_pytorch/quantization/dtypes/int_impl.py).
+"""INT fake-quant codec, aligned with AMCT (amct_pytorch/quantization/dtypes/int_impl.py).
 
 Keep the numerics byte-identical to AMCT; the oracle test compares both
 implementations elementwise. Notable details copied on purpose:
 
-* round_ste is "round half away from zero" with a straight-through estimator on
+* round_ste is round to nearest, ties to even with a straight-through estimator on
   the backward pass (forward value = torch.round);
 * weight path: qmax = 2**(bits-1)-1, clamp to [-qmax, qmax] (symmetric, one code
   wasted), scale = clamp(abs_max/qmax, min=1e-9), abs_max over dim=1;
@@ -43,6 +43,8 @@ def weight_inject(tensor: torch.Tensor, bits: int = 8, v: torch.Tensor | float =
 def act_inject(tensor: torch.Tensor, bits: int = 8) -> torch.Tensor:
     """AMCT dynamic_per_token_quant(): per-token symmetric QDQ (no v support)."""
     dtype = tensor.dtype
+    if dtype == torch.float16:
+        tensor = tensor.float()
     qmax = 2 ** (bits - 1) - 1
     qmin = -(2 ** (bits - 1))
     abs_max = torch.abs(tensor).max(dim=-1, keepdim=True)[0].clamp(min=1e-5)

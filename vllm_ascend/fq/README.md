@@ -1,61 +1,23 @@
-# `vllm_ascend.fq` — version-decoupled fake-quant injection
+# 伪量化核心框架
 
-Four layers, one config, three ways to reach the injection point.
+在原生算子消费张量前模拟指定格式的舍入与截断。宿主决定存储方式，算法变换逻辑张量，目标格式决定量化误差。
 
-```
-config (spec)          who/what/where: axes, layouts, targets, excludes
-  └─ adapters/         per-model facts: hook, module-name globs, host layouts, excludes
-  └─ codecs.py         per-format math: decode/encode pairs for every host layout
-  └─ dtypes/           per-target math: hifp4 / hifp8 / mxfp8 / int (fake-quant)
-  └─ proxy.py          the only injector: decode -> QDQ -> encode, once per module
-  └─ act.py            activation axis: QDQ on every forward (idempotent)
-  └─ injection.py        route C: patch the model's after-load hook (FQ_SPEC)
-  └─ trace.py          facts: weights/acts counts, by_axis, JSON dump
-```
+## 从需求找到入口
 
-## Add a model
-1. `python -m vllm_ascend.fq.tools.probe_model --model <ckpt> --keys` (real key patterns);
-2. dump `named_modules()` once; write the three tables (hook / names / layouts)
-   into `adapters/builtin.py`;
-3. `python -m vllm_ascend.fq.tools.verify --spec <spec> --model <ckpt>` → `problems: none`;
-4. `python -m vllm_ascend.fq.tools.selftest` → all scenarios pass.
-
-## Add a format
-One entry in `codecs.LAYOUTS` (decode, encode, weight params, scale params, block)
-plus a round-trip case in `selftest`. Never add a second injection convention.
-
-## Measure
-Set `FQ_TRACE=/path/trace.json` for a diagnostic request. Compare each rank's
-observed modules, projections and tensor roles with its approved plan.
-Counts alone cannot distinguish missing targets from extra hits.
-
-## Tools (all runnable before spending GPU time)
-
-| tool | what it answers | fails loudly when |
+| 需要处理什么 | 先看哪里 | 验证什么 |
 |---|---|---|
-| `probe_model --fingerprint` | is this the official checkpoint or a re-export? dims / experts / MTP / dtype histogram / modelslim markers | — |
-| `probe_model --keys` | what are the real key patterns in the checkpoint? | — |
-| `verify --spec ... --keys` | does the adapter cover hook + layouts + real keys? | `problems` non-empty |
-| `selftest` | codec round-trips + fake-model injection + act axis + asymmetric int8 | any assertion |
-| `counterfactual capture/compare` | did the numbers actually change? (identity vs real target) | `mean |Δlogprob|` ≤ 1e-3 |
-| `make_overlay_ckpt` | build route-B overlay (symlinked weights, rewritten config, keeps `fq_inner_method`) | source config unreadable |
+| 新模型或新投影 | [模型适配](adapters/builtin.py) 与实际消费方法 | 模块名、加载时机、分片、权重与激活是否分别命中 |
+| 新目标格式 | [格式实现](dtypes/) 和 [注册表](registry.py) | 分组轴、舍入边界、零值和设备对拍 |
+| 新算法 | [变换定义](algorithms/base.py) 和 [单轴执行](quantizers/axis.py) | 参数归属、配对关系、仅变换残差和 QDQ 次数 |
+| 新宿主布局 | [编解码](codecs.py) 与 [宿主接口](host.py) | 权重、尺度与偏移的布局和回读值 |
+| 新版本接线 | [接入指南](INTEGRATION.md) | 原生方法签名、真实输入和恢复路径 |
 
-## Two rules that cost real debugging time
+## 看懂一次注入
 
-1. **Two naming spaces.** Adapter globs are matched twice: against *checkpoint keys*
-   (`verify --keys`) and against *runtime module prefixes* (`get_quant_method(prefix)`).
-   They differ: V4.1 checkpoints say `layers.6.ffn.experts.0.w1.weight` while the runtime
-   module is `language_model.model.layers.6.mlp.experts`. Cover both, and when nothing
-   injects, walk `registered → adapter → gqm entry → wrap → trace.weights`.
-2. **`inner=None` looks healthy.** A delegating overlay whose inner config failed to build
-   makes every linear "unquantized": the service starts, KV is computed, nothing is quantized.
-   Always check the mark for `inner <method> -> <NativeConfig>` before trusting a run.
+以 Linear 为例，权重 W 在加载或绑定时处理一次，激活 X 在每次前向计算前处理。只选 W 时保留原始 X。若算法要求双侧变换，须明确允许改动两侧。
 
-## Invariants worth asserting in CI
+- 普通 BF16 张量可直接调用目标格式的 fake_quant，结果回到输入类型。
+- [流水线](pipeline.py) 按轴组装算法与格式。变换按顺序执行，量化阶段接管或由格式实现兜底。
+- 量化权重先解码，再注入并写回原生布局。回写可能引入额外误差，须分别检查目标值和宿主回读值。
 
-- Compare the registered scheme and post-load carrier at the same preparation
-  stage with identical host tensors, target and grid.
-- Check weight writes separately from activation consumption. In compiled
-  mode, use runtime evidence independent of eager Python markers.
-- asymmetric int8 (`weight_offset ≠ 0`) uses `int8_per_channel_asym`; the symmetric layout must
-  refuse it rather than silently compute the wrong numbers.
+[模块索引](STRUCTURE.md) · [设计约束](design.md) · [接入指南](INTEGRATION.md)

@@ -56,6 +56,19 @@ class Layout:
     input_axis: int = -1
 
 
+def _check_scale(layout, scale):
+    """Check only selected weight bytes, outside the shape-error fallback."""
+    from .codecs import format_of
+    if format_of(layout.name).scale_dtype != "e8m0":
+        return
+    if scale.dtype == torch.float32:
+        invalid = ~torch.isfinite(scale)
+    else:
+        invalid = scale.contiguous().view(torch.uint8) == 0xff
+    if invalid.any():
+        raise ValueError(f"{layout.name}: invalid E8M0 scale")
+
+
 def build_layout(name: str) -> Layout:
     """Map a declared layout id to its (self-contained) codec pair."""
     from .codecs import LAYOUTS, format_of
@@ -295,6 +308,8 @@ def _inject_segments(module: torch.nn.Module, prefix: str, axis: str, planned, c
                 logger.warning("[fq] %s: segment %s (%s) has no scale; left alone",
                                prefix, seg.label, seg.layout)
                 return False
+        if scale_cpu is not None:
+            _check_scale(lay, scale_cpu)
         decoded = (lay.decode(part_cpu, scale_cpu, lay.block_size) if scale_cpu is not None
                    else lay.decode(part_cpu, lay.block_size))
         encoded = (codec.encode(codec.fake_quant(decoded), scale_cpu, lay.block_size)
@@ -490,11 +505,13 @@ def _prepare(module, codec, lay, prefix, axis, grid, weight, scale, wname, sname
 
     _t0 = _time.perf_counter()
     with torch.no_grad():
+        scale_cpu = _cpu(scale)
+        _check_scale(lay, scale_cpu)
         try:
             decoded = (
-                lay.decode(_cpu(weight), _cpu(scale), _cpu(offset), lay.block_size)
+                lay.decode(_cpu(weight), scale_cpu, _cpu(offset), lay.block_size)
                 if offset is not None
-                else lay.decode(_cpu(weight), _cpu(scale), lay.block_size)
+                else lay.decode(_cpu(weight), scale_cpu, lay.block_size)
             )
         except Exception as exc:  # noqa: BLE001 - unknown runtime shape: skip, do not break the model
             # Unknown/absorbed layouts (e.g. grouped attn projections in V4.1) are

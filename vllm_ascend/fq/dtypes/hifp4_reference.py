@@ -237,7 +237,7 @@ def _hifx_three_level_quantize(x, qdim, *, prims, k=None, v=None):
     group_nan = group_nan.any(dim=qdim - 1, keepdim=True)
     group_nan = group_nan.any(dim=qdim - 2, keepdim=True)
     out = torch.where(
-        torch.broadcast_to(group_nan, out.shape), torch.full_like(out, torch.nan), out
+        group_nan, torch.full_like(out, torch.nan), out
     )
 
     return out.flatten(qdim - 3, qdim)
@@ -250,7 +250,7 @@ def _hif4_reference_quantize(x, qdim):
 
 
 @torch.no_grad()
-def hif4_fake_quant_reference(fp_tensor, qdim=-1):
+def hif4_fake_quant_reference(fp_tensor, qdim=-1, *, powers=None):
     """Pure-torch HiF4 fake-quant, aligned with HiFloat4-private quant_hifx."""
     dtype_ori = fp_tensor.dtype
     x = fp_tensor.to(torch.float32)
@@ -267,4 +267,22 @@ def hif4_fake_quant_reference(fp_tensor, qdim=-1):
             "got {}".format(dim_len)
         )
 
-    return _hif4_reference_quantize(x, qdim).to(dtype_ori)
+    if powers is None:
+        return _hif4_reference_quantize(x, qdim).to(dtype_ori)
+
+    # ACLGraph decode can produce NaN scales with dtype reinterpretation.
+    # Preload FP32 powers 2**[-149..127] before capture. Correct log2 near
+    # exact power boundaries by comparing against the adjacent table entries.
+    def power(e):
+        indices = e.clamp(-149, 127).long() + 149
+        return torch.index_select(powers, 0, indices.reshape(-1)).reshape(e.shape)
+
+    def floor_log(a):
+        e = torch.floor(torch.log2(a))
+        return e - (power(e) > a).float() + ((e < 127) & (power(e + 1) <= a)).float()
+
+    def mul(a, e):
+        return a * power(e) if torch.is_tensor(e) else a * (2.0 ** e)
+
+    ops = _HifxPrims(floor_log, torch.round, torch.floor, torch.clamp, power, mul)
+    return _hifx_three_level_quantize(x, qdim, prims=ops).to(dtype_ori)

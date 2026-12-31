@@ -43,19 +43,21 @@ class FlatQuant(Transform):
             raise ValueError("flatquant requires left_trans/right_trans from the sidecar.")
         self.left_trans = left_trans
         self.right_trans = right_trans
-        self.diag_scale = diag_scale
         self.left_dim = left_dim if left_dim is not None else left_trans.shape[0]
         self.right_dim = right_dim if right_dim is not None else right_trans.shape[0]
+        # Freeze the sidecar before capture. A tensor-dependent Python branch
+        # in forward breaks fullgraph and synchronizes the device on every token.
+        self.diag_scale = None
+        if diag_scale is not None:
+            diag = diag_scale.detach().float().reshape(self.left_dim, self.right_dim).clone()
+            if not torch.isfinite(diag).all():
+                raise ValueError("FlatQuant diag_scale contains NaN or Inf.")
+            if torch.any(diag.abs() < 1e-8):
+                raise ValueError("FlatQuant diag_scale contains near-zero values.")
+            self.diag_scale = diag
 
-    def _diag(self, dtype: torch.dtype, device) -> torch.Tensor | None:
-        if self.diag_scale is None:
-            return None
-        diag = self.diag_scale.to(device=device, dtype=torch.float32).reshape(self.left_dim, self.right_dim)
-        if not torch.isfinite(diag).all():
-            raise ValueError("FlatQuant diag_scale contains NaN or Inf.")
-        if torch.any(diag.abs() < 1e-8):
-            raise ValueError("FlatQuant diag_scale contains near-zero values.")
-        return diag
+    def _diag(self, device) -> torch.Tensor | None:
+        return None if self.diag_scale is None else self.diag_scale.to(device=device)
 
     def apply(self, x: torch.Tensor, ctx: TransformContext) -> tuple[torch.Tensor, float]:
         if ctx.is_weight:
@@ -65,7 +67,7 @@ class FlatQuant(Transform):
     def _activation(self, x: torch.Tensor) -> torch.Tensor:
         shape = x.shape
         reshaped = x.reshape(-1, self.left_dim, self.right_dim)
-        diag = self._diag(x.dtype, x.device)
+        diag = self._diag(x.device)
         if diag is not None:
             reshaped = reshaped * diag.reshape(1, self.left_dim, self.right_dim).to(x.dtype)
         left = self.left_trans.to(device=x.device, dtype=x.dtype)
@@ -79,7 +81,7 @@ class FlatQuant(Transform):
     def _weight(self, w: torch.Tensor) -> torch.Tensor:
         original_shape = w.shape
         blocked = w.to(torch.float32).reshape(-1, self.left_dim, self.right_dim)
-        diag = self._diag(torch.float32, w.device)
+        diag = self._diag(w.device)
         if diag is not None:
             blocked = blocked / diag.unsqueeze(0)
         inv_left = inverse_fp32(self.left_trans.to(w.device))

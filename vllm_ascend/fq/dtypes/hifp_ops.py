@@ -15,19 +15,9 @@
 # limitations under the License.
 # ----------------------------------------------------------------------------
 
-"""HiFP backend layer: AMCT ops first, pure-PyTorch reference fallback.
+"""BF16 QDQ prefers compatible quant_cy kernels. Torch is the portable fallback.
 
-One entry point per format, two interchangeable backends:
-
-* **AMCT ops** (what a real AMCT deployment runs): the native ``torch_npu``
-  HiFloat8 cast / ``amct_ops.hifloat8_cast`` and ``amct_ops.hifloat4_cast``
-  kernels. Used whenever they are importable *and* the tensor lives on an NPU.
-* **Pure-PyTorch reference** (:mod:`hifp8_reference` / :mod:`hifp4_reference`,
-  bit-exact with the AMCT golden values): the portable path, used on CPU and
-  wherever the ops are not installed.
-
-So installing ``amct_ops`` silently switches the pipeline to the operator path
-without any code change, and the numerical semantics stay AMCT's.
+Native casting and packing helpers retain their separate deployment contracts.
 """
 
 import functools
@@ -129,30 +119,47 @@ def hifloat8_fake_quant(fp_tensor):
     raise RuntimeError(_HIFLOAT8_BACKEND_REQUIRED)
 
 
-# ---- HiFP8 dispatch ----------------------------------------------------
-@torch.no_grad()
-def hifp8_qdq(fp_tensor):
-    """HiFP8 fake quant: native cast -> amct_ops -> pure-torch reference."""
-    if is_native_hifloat8_cast_available():
-        try:
-            return _native_hifloat8_fake_quant(fp_tensor)
-        except _HIFLOAT8_BACKEND_ERRORS:
-            pass
-
+@functools.lru_cache(maxsize=16)
+def resolve_hif_kernel(bits, device):
+    """Resolve once before capture. Never substitute a different HiF8 codebook."""
+    if getattr(device, "type", str(device).split(":")[0]) != "npu":
+        return None
     try:
-        ops = _load_amct_ops_cast()
-    except _HIFLOAT8_BACKEND_ERRORS:
-        ops = None
-    if ops is not None:
-        try:
-            return _amct_ops_hifloat8_fake_quant(fp_tensor, *ops)
-        except _HIFLOAT8_BACKEND_ERRORS:
-            pass
+        if bits == 4:
+            return _quant_cy_hif4()
+        from quant_cy import api
+        if not callable(api.kernel_entries().get("hif8")):
+            return None
+        kernel = api.quant_dequant_hif8
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        return None
+    return kernel if _matches_hif8(kernel, device) else None
 
-    return hifp8_reference.hifloat8_fake_quant(fp_tensor)
+
+def _matches_hif8(kernel, device):
+    # HiF8 is elementwise. Cover every BF16 encoding once per worker/device.
+    sample = torch.arange(65536, dtype=torch.int32).short().view(torch.bfloat16)
+    expected = hifp8_reference.hifloat8_fake_quant(sample)
+    actual = kernel(sample.to(device))
+    if (actual.dtype != sample.dtype or actual.shape != sample.shape
+            or actual.device != torch.device(device)):
+        return None
+    return torch.allclose(actual.cpu(), expected, rtol=0, atol=0, equal_nan=True)
 
 
-# ---- HiFP4 dispatch ----------------------------------------------------
+@torch.no_grad()
+def hifp8_dispatch(fp_tensor):
+    if fp_tensor.device.type == "npu" and fp_tensor.dtype == torch.bfloat16 and fp_tensor.numel():
+        kernel = resolve_hif_kernel(8, fp_tensor.device)
+        if kernel is not None:
+            return kernel(fp_tensor), "quant_cy"
+    return hifp8_reference.hifloat8_fake_quant(fp_tensor), "torch"
+
+
+def hifp8_qdq(fp_tensor):
+    return hifp8_dispatch(fp_tensor)[0]
+
+
 @functools.lru_cache(maxsize=1)
 def _amct_ops_hif4_kernel():
     """Load the amct_ops HiFP4 fake-quant kernel once (``None`` if absent)."""
@@ -163,21 +170,37 @@ def _amct_ops_hif4_kernel():
     return _npu_fq
 
 
-@torch.no_grad()
-def hifp4_qdq(fp_tensor, qdim=-1):
-    return hifp4_dispatch(fp_tensor, qdim)[0]
+@functools.lru_cache(maxsize=1)
+def _quant_cy_hif4():
+    """Resolve outside capture. The public API otherwise silently permits Torch fallback."""
+    from quant_cy import api
+    if not callable(api.kernel_entries().get("hif4")):
+        raise RuntimeError("quant_cy HiF4 NPU kernel is not registered")
+    return api.quant_dequant_hif4
 
 
 @torch.no_grad()
-def hifp4_dispatch(fp_tensor, qdim=-1):
-    """HiFP4 fake quant: amct_ops NPU kernel -> pure-torch reference."""
-    if fp_tensor.device.type == "npu" and fp_tensor.dtype in (
-        torch.float16,
-        torch.bfloat16,
-    ):
-        kernel = _amct_ops_hif4_kernel()
+def hifp4_qdq(fp_tensor, qdim=-1, *, backend="auto"):
+    return hifp4_dispatch(fp_tensor, qdim, backend=backend)[0]
+
+
+@torch.no_grad()
+def hifp4_dispatch(fp_tensor, qdim=-1, *, backend="auto"):
+    """Explicit requests fail closed. Auto prefers quant_cy then Torch."""
+    if backend not in ("auto", "quant_cy"):
+        raise ValueError(f"unknown HiFP4 backend: {backend}")
+    explicit = backend == "quant_cy"
+    if (fp_tensor.device.type == "npu" and fp_tensor.dtype == torch.bfloat16
+            and fp_tensor.ndim == 2 and qdim in (-1, 1) and fp_tensor.is_contiguous()
+            and fp_tensor.numel() and fp_tensor.shape[1] % 64 == 0):
+        kernel = _quant_cy_hif4() if explicit else resolve_hif_kernel(4, fp_tensor.device)
         if kernel is not None:
-            return kernel(fp_tensor, qdim=qdim), "amct_ops"
+            out = kernel(fp_tensor, dim=-1)
+            if (out.shape, out.dtype, out.device) != (fp_tensor.shape, fp_tensor.dtype, fp_tensor.device):
+                raise RuntimeError("quant_cy changed the HiFP4 tensor contract")
+            return out, "quant_cy"
+    elif explicit:
+        raise ValueError("quant_cy requires NPU contiguous BF16 [N,K], K divisible by 64")
     return hif4_fake_quant_reference(fp_tensor, qdim), "torch"
 
 

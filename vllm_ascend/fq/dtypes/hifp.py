@@ -1,24 +1,7 @@
-"""HiFP codec (HiFP8 / HiFP4).
+"""HiFP4 block QDQ and HiFP8 casts.
 
-Three different implementations exist for HiFP8 in this project's history, and
-they are NOT interchangeable on A3:
-
-* AMCT ``dtypes/hifp.py::hifloat8_fake_quant`` -> requires the native torch_npu
-  HiFloat8 cast or ``amct_ops``; A3 has no native hifloat8 cast
-  (``aclnnCast 161002``), so AMCT raises there and cannot be the A3 oracle.
-* our own pure-PyTorch bit-exact cast (``_legacy_hifp8.hifloat8_fake_quant``),
-  aligned with AMCT-Q's ``hifloat8_cast.cpp`` golden values -> the A3 golden.
-* the deploy-op semantics used for the validated 27B runs: per-output-channel
-  ``abs_max/16`` for weights and per-token ``abs_max/15`` for activations
-  (``NpuHIF8Linear``), i.e. a *scale rule* wrapped around the same cast.
-
-So the codec exposes ``scale_rule``:
-
-* ``"dtype"``     : pure cast, same semantics as AMCT's dtype layer;
-* ``"npu_hif8"``  : cast wrapped in the NPU deploy-op scaling (what the old 27B
-                    validation used; needed to reproduce those results).
-
-HiFP4 uses amct_ops on eligible NPU tensors, otherwise the Torch reference.
+Use dtype for elementwise HiFP8. The explicit npu_hif8 deployment rule
+adds per-output weight scaling and per-token activation scaling.
 """
 
 from __future__ import annotations
@@ -30,7 +13,7 @@ from .hifp8_reference import (
     fake_hifp8_activation_qdq,
     fake_hifp8_weight_qdq,
 )
-from .hifp_ops import hifp4_dispatch, hifp8_qdq
+from .hifp_ops import hifp4_dispatch, hifp8_dispatch
 from .base import Codec
 
 SCALE_RULES = ("dtype", "npu_hif8")
@@ -71,4 +54,5 @@ class HifpCodec(Codec):
 
         if self.scale_rule == "npu_hif8":
             return fake_hifp8_activation_qdq(x) if self.is_act else fake_hifp8_weight_qdq(x)
-        return hifp8_qdq(x).detach() + (x - x.detach())
+        dequant, self.last_backend = hifp8_dispatch(x)
+        return dequant.detach() + (x - x.detach())

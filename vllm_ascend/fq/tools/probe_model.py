@@ -22,8 +22,10 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
+from .precheck_keys import read_header
 from ..adapters import BUILTIN_ADAPTERS, ModelAdapter, resolve_adapter
 from ..compat import resolve_hook, vllm_ascend_version
 
@@ -140,12 +142,29 @@ def check(report: dict[str, Any]) -> list[str]:
 _MODELSLIM_MARKERS = ("deq_scale", "quant_bias", "weight_offset_", "quant_model_description")
 
 
-def _safetensors_header(path: str) -> dict[str, Any]:
-    import struct
-
-    with open(path, "rb") as stream:
-        (size,) = struct.unpack("<Q", stream.read(8))
-        return json.loads(stream.read(size))
+def layer_shapes(model_dir: str, layer: int) -> dict[str, dict[str, Any]]:
+    """Inspect physical checkpoint tensors, without predicting post-load layouts."""
+    root = Path(model_dir)
+    index = root / "model.safetensors.index.json"
+    shards = {p.name: p for p in root.glob("*.safetensors")}
+    marker = f".layers.{layer}."
+    expected = {}
+    if index.is_file():
+        weights = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+        expected = {key: name for key, name in weights.items() if marker in "." + key}
+        if not expected or set(expected.values()) - shards.keys():
+            raise ValueError(f"missing index entries or shards for layer {layer}")
+    rows = {}
+    for name in sorted(set(expected.values()) or shards):
+        for key, meta in read_header(shards[name]).items():
+            if marker not in "." + key or (expected and expected.get(key) != name):
+                continue
+            if key in rows:
+                raise ValueError(f"duplicate tensor: {key}")
+            rows[key] = {"shape": meta["shape"], "dtype": meta["dtype"]}
+    if not rows or expected.keys() - rows.keys():
+        raise ValueError(f"missing tensors for layer {layer}")
+    return rows
 
 
 def fingerprint(model_dir: str) -> dict[str, Any]:
@@ -200,21 +219,18 @@ def fingerprint(model_dir: str) -> dict[str, Any]:
         out["modelslim_markers"] = sorted(
             {m for m in _MODELSLIM_MARKERS if any(m in k for k in weight_map)}
         )
-        # dtype histogram from the first shard's header (no weights are read)
         shards = sorted(glob.glob(os.path.join(root, "*.safetensors")))
         # sample several shards: a single shard is not representative (e.g. shard 0 may be all BF16)
-        for shard in shards[:1] + shards[len(shards) // 2: len(shards) // 2 + 1] + shards[-1:]:
+        for shard in dict.fromkeys(shards[:1] + shards[len(shards) // 2:][:1] + shards[-1:]):
             try:
-                header = _safetensors_header(shard)
+                header = read_header(shard)
             except Exception as exc:  # noqa: BLE001
                 out["dtype_error"] = str(exc)[:120]
                 continue
-            for key, meta in header.items():
-                if key == "__metadata__":
-                    continue
+            for meta in header.values():
                 dtype = meta.get("dtype", "?")
                 dtypes[dtype] = dtypes.get(dtype, 0) + 1
-    out["dtype_histogram_shard0"] = dtypes
+    out["dtype_histogram_sample"] = dtypes
 
     quant = out.get("quantization_config") or {}
     native_like = quant.get("quant_method") in {"fp8", "mxfp8", "compressed-tensors"} and not out["modelslim_markers"]
@@ -237,7 +253,7 @@ def _print_fingerprint(info: dict[str, Any]) -> None:
     print(f"keys / groups    : {info.get('keys_total')} keys, {info.get('expert_groups')} expert groups "
           f"(routed layers {info.get('routed_layers')}, mtp {info.get('mtp_layers')})")
     print(f"keys per layer    : routed {info.get('keys_per_routed_layer')}, mtp {info.get('keys_per_mtp_layer')}")
-    print(f"dtypes (shard 0) : {info.get('dtype_histogram_shard0')}")
+    print(f"dtypes (sample) : {info.get('dtype_histogram_sample')}")
     print(f"modelslim markers: {info.get('modelslim_markers') or 'none'}")
     print(f"jinja template   : {info.get('has_jinja_chat_template')}"
           f"   encoding/ {info.get('has_encoding_reference')}   inference/ {info.get('has_inference_reference')}")
@@ -333,12 +349,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true", help="exit non-zero if not ready")
     parser.add_argument("--json", action="store_true", help="emit JSON instead of text")
     parser.add_argument("--list", action="store_true", help="list built-in adapters")
+    parser.add_argument("--layer", type=int, help="inspect stored tensor shapes and dtypes for one zero-based layer")
     parser.add_argument("--keys", action="store_true", help="dump real checkpoint key patterns")
     parser.add_argument("--fingerprint", action="store_true",
                         help="structure fingerprint: dims/experts/MTP/dtypes/modelslim markers")
     parser.add_argument("--runtime", metavar="WS_ROOT",
                         help="check adapter patterns against runtime module prefixes derived from WS_ROOT sources")
     args = parser.parse_args(argv)
+
+    if args.layer is not None:
+        if args.layer < 0 or not args.model or args.check or args.keys or args.runtime or args.fingerprint or args.list:
+            parser.error("--layer requires --model and a nonnegative layer number, optionally --json")
+        try:
+            rows = layer_shapes(args.model, args.layer)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            parser.error(str(exc))
+        if args.json:
+            print(json.dumps(rows, sort_keys=True))
+        else:
+            for key, row in sorted(rows.items()):
+                print(key, row["shape"], row["dtype"])
+        return 0
 
     if args.list:
         for adapter in BUILTIN_ADAPTERS:
