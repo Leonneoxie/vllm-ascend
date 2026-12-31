@@ -74,6 +74,19 @@ def graph_activation(fmt, device, width, pair=None):
     return apply
 
 
+def cache_pages(pages, key, hnd, physical):
+    """Validate before native writes and expose [page, token, head, dim] views."""
+    if len(pages) != 2 or any(p.ndim != 4 or p.dtype != torch.bfloat16
+                              or p.device != key.device for p in pages):
+        raise ValueError("unsupported page layout")
+    k, v = (p.transpose(1, 2) if hnd else p for p in pages)
+    if k.shape != v.shape or k.shape[2:] != key.shape[1:]:
+        raise ValueError("unsupported page layout")
+    if not physical or min(physical) < 0 or max(physical) >= k.size(0) * k.size(1):
+        raise ValueError("bad physical slot")
+    return k, v
+
+
 def cache_rows(apply, key, value, slots, count):
     """Eager decoder only. [token, KV head, head dim], no PCP or sharing."""
     if (key.ndim != 3 or value.shape != key.shape or slots.ndim != 1
