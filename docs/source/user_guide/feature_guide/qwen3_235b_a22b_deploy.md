@@ -61,7 +61,7 @@ speedup.
 | Backend | Enable with | KV cache | Weights | Status |
 |---|---|---|---|---|
 | FIA (default) | -- | BF16 | BF16 | validated |
-| FA (ops-transformer flash_attn) | `VLLM_ASCEND_ATTN_BACKEND=OPS_FA` | BF16 | BF16 | validated (matches FIA bit-for-bit) |
+| FA (ops-transformer flash_attn) | `VLLM_ASCEND_ATTN_BACKEND=OPS_FA` | BF16 | BF16 | validated (kernel-level parity; e2e greedy text matches FIA) |
 | QFA (C8-MXFP) | `VLLM_ASCEND_BF16_QFA=1` + `--kv-cache-dtype mxfp8 --block-size 512` | mxfp8 (4-tuple) | BF16 | validated |
 
 
@@ -122,7 +122,7 @@ Re-check the attention shape and the QFA path on synthetic tensors first:
 python benchmarks/bench_c8_mxfp_qfa.py --preset qwen3-235b --cases 2048:2048,512:4096
 ```
 
-Expected: FA matches FIA bit-for-bit, QFA within ~5e-2 max error and cos >= 0.999.
+Expected: FA has the same numerical error vs fp32 as FIA (full-model greedy text may differ at near ties), QFA within ~5e-2 max error and cos >= 0.999.
 
 ## 7.5 Profiling: prove FA / QFA actually covers every layer
 
@@ -266,7 +266,7 @@ parameters so that only the attention/KV format changes:
 | # | Weights | KV | Attention | Expected trade-off |
 |---|---|---|---|---|
 | 1 | BF16 | BF16 | FIA (default) | Reference accuracy and latency |
-| 2 | BF16 | BF16 | FA | Same numerics as 1 (FA matches FIA bit-for-bit); confirms the operator swap is free |
+| 2 | BF16 | BF16 | FA | Same numerical class as 1 (kernel-level parity; token logprobs can differ by ~1e-2); confirms the operator swap is free |
 | 3 | BF16 | mxfp8 | QFA | ~2x concurrency, 25-38% faster prefill kernel, slightly slower single-token decode, ~5e-2 max error |
 
 For each row record:

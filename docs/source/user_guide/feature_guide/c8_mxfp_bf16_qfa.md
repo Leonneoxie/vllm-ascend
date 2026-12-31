@@ -22,8 +22,7 @@ export VLLM_ASCEND_BF16_QFA=1
 
 vllm serve <bf16-model> \
   --kv-cache-dtype mxfp8 \
-  --block-size 512 \
-  --quantization ascend   # keep your usual setting; no quant recipe is required
+  --block-size 512
 ```
 
 Requirements:
@@ -79,10 +78,11 @@ also allows more KV blocks for the same HBM budget.
 Supported:
 
 - **PIECEWISE**: QFA runs outside the compiled region as a plain call.
-- **FULL / FULL_DECODE_ONLY**: `npugraph_ex` captures the allocating QFA wrapper
-  and the in-graph metadata op; replay correctness comes from the model
-  runner's persistent `query_start_loc_gpu` / `seq_lens_gpu` buffers, so each
-  replay re-reads the current step's lengths.
+- **FULL / FULL_DECODE_ONLY**: the ACL graph (via `npugraph_ex` where enabled,
+  default ACL graph otherwise) captures the allocating QFA wrapper and the
+  in-graph metadata op; replay correctness comes from the model runner's
+  persistent `query_start_loc_gpu` / `seq_lens_gpu` buffers, so each replay
+  re-reads the current step's lengths.
 
 ## Notes
 
@@ -116,7 +116,7 @@ The backend only accepts full (causal) attention layers whose KV cache is a
 on the cache dtype and the layer's spec, not on the architecture name. The
 table tracks what has actually been checked:
 
-| Model | Attention shape | Status |
+| Model | Attention shape | Status (attention shape checked with the benchmark) |
 |---|---|---|
 | Qwen3-235B-A22B (Qwen3Moe) | 64 Q / 4 KV / D=128 | **validated** (FA and QFA vs fp32 reference) |
 | Hy3 (Hunyuan) | 64 Q / 8 KV / D=128 | **validated** (FA bit-identical to FIA; QFA cos 0.9993) |
@@ -130,7 +130,7 @@ validated with the benchmark below.
 
 ## Validation must-knows
 
-End-to-end and TND-only deliveries: follow
+End-to-end validation (including quant mode 3 with its TND-only q descale layout): follow
 [qfa_tnd_adaptation_guide.md](qfa_tnd_adaptation_guide.md).
 
 The BF16-only operator swap lives in
@@ -180,6 +180,7 @@ Latency = attention kernel only (A5).
 | 32/8/128 (Qwen3-8B) | 2048 / 2048 | 0.14 ms | 0.15 ms | 0.10 ms | 5.86e-02 | 0.99930 |
 | 32/8/128 (Qwen3-8B) | 512 / 4096 | 0.12 ms | 0.12 ms | 0.08 ms | 6.21e-04 | 0.99932 |
 
-FA matches FIA bit-for-bit in every row, so the BF16 FA path is numerically
-equivalent to the default backend; QFA trades 8-bit attention precision for
-25-38% kernel speedup and a halved KV cache.
+FA reports the same max/mean error against the fp32 reference as FIA in every
+row (at full-model level two kernels can still differ in last-bit rounding);
+QFA trades 8-bit attention precision for 25-38% kernel speedup and a halved KV
+cache.

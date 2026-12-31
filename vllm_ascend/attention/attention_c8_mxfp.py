@@ -678,7 +678,9 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         identical scales -- following the operator doc's G*Q_S boundary.
 
         The decision reads the query shape, not the scheduler state, so MTP
-        verify steps take the decode layout too.
+        verify steps take the decode layout too. Mode 3
+        (VLLM_ASCEND_QFA_QUANT_MODE=3) always returns TND instead, because that
+        delivery ships no N2TGD template.
         """
         # Mode 3 deliveries only accept the TND q descale template.
         if qfa_quant_mode() == 3:

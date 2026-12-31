@@ -34,7 +34,7 @@ quant_flash_attn(
     q_descale,        # TND or N2TGD, E8M0 (see below)
     k_descale,        # (nb, KV_N, 32, D//64, 16, 2)
     v_descale,        # (nb, KV_N, D//16, 8, 16, 2)
-    quant_mode=1, block_table=(batch, nb) int32,
+    quant_mode=1, block_table=(batch, nb) int32,   # 1 default, or 3 via VLLM_ASCEND_QFA_QUANT_MODE
     cu_seqlens_q=(batch+1,) int32, seqused_kv=(batch,) int32,
     attn_mask=(int8 2048x2048 causal, or None), metadata=...,
     layout_q='TND', layout_kv='PA_NZ', layout_out='TND')
@@ -42,8 +42,8 @@ quant_flash_attn(
 
 ### q descale layout
 
-Chosen from `G * max_seqlen_q` against `QFA_QSCALE_N2TGD_MAX_G_TIMES_QS = 80`
-(`_qfa_query_scale_for_layout`):
+Mode 1: chosen from `G * max_seqlen_q` against `QFA_QSCALE_N2TGD_MAX_G_TIMES_QS = 80`
+(`_qfa_query_scale_for_layout`); mode 3 always uses TND:
 
 | Condition | Layout | Shape | Typical step |
 |---|---|---|---|
@@ -63,11 +63,13 @@ no N2TGD template.
 | Condition | mask_mode | attn_mask |
 |---|---|---|
 | `max_seqlen_q == 1` | 0 (NO_MASK) | None |
-| otherwise | 3 (CAUSAL) | int8 2048x2048 lower-triangular |
+| otherwise | 3 (CAUSAL) | int8 2048x2048 upper-triangular (nonzero = masked, triu diagonal=1) |
 
 ## Per-model shapes
 
 Concrete values per rank for D=128, block size 512 (`nb` = KV blocks, `T` = tokens in the batch).
+
+Mode 1 shapes (mode 3 uses the TND prefill layout for both rows):
 
 | Model (TP) | q fp8 | q descale (prefill) | q descale (decode) | k/v cache |
 |---|---|---|---|---|

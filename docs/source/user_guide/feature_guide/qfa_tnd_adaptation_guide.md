@@ -1,7 +1,7 @@
 # QFA TND adaptation and evaluation guide
 
-A step-by-step recipe for validating the BF16 -> QFA path (and the TND-only
-operator delivery) on Ascend A5. Written so another agent can follow it without
+A step-by-step recipe for validating the BF16 -> QFA path (including the
+quant mode 3 TND-only q descale delivery) on Ascend A5. Written so another agent can follow it without
 re-deriving the context: every step has a command, an expected result and a
 pass/fail rule.
 
@@ -25,7 +25,7 @@ python benchmarks/bench_c8_mxfp_qfa.py --preset hy3 --cases 1:4096
 
 Pass rules:
 
-- FA column matches FIA bit-for-bit (max error identical to the fp32 reference);
+- FA has the same numerical error against the fp32 reference as FIA;
 - QFA max error about 5e-2 at 2048 tokens, cos >= 0.999;
 - no exception from `quant_flash_attn` (this exercises the same packet-packed
   PA_NZ views the runtime uses).
@@ -115,8 +115,8 @@ record one table:
 |---|---|---|
 | 1 | BF16 KV, default FIA backend | accuracy/latency reference |
 | 2 | BF16 KV, `VLLM_ASCEND_ATTN_BACKEND=OPS_FA` | operator swap is free (must equal 1) |
-| 3 | mxfp8 KV, QFA with `auto` | production candidate |
-| 4 | mxfp8 KV, QFA with `tnd` | TND-only delivery candidate |
+| 3 | mxfp8 KV, `VLLM_ASCEND_QFA_QUANT_MODE=1` | production candidate (softmax FP32) |
+| 4 | mxfp8 KV, `VLLM_ASCEND_QFA_QUANT_MODE=3` | mode 3 delivery candidate (softmax FP16, TND q descale) |
 
 Record per row: output tokens/s at concurrency 1/8/32/64, TTFT and TPOT
 p50/p99, largest concurrency inside the latency SLO, allocated KV tokens, and
@@ -125,7 +125,7 @@ diverge quickly under 8-bit attention.
 
 ## 7. Pass/fail summary
 
-- [ ] `bench_c8_mxfp_qfa.py` preset runs clean; FA == FIA, QFA cos >= 0.999.
+- [ ] `bench_c8_mxfp_qfa.py` preset runs clean; FA numerical error matches FIA, QFA cos >= 0.999.
 - [ ] Eager server starts with mxfp8 KV and serves a completion.
 - [ ] Dispatch coverage is N/N with no other backend.
 - [ ] Graph mode captures and returns the same text as eager.
