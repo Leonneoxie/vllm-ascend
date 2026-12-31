@@ -72,3 +72,26 @@ def graph_activation(fmt, device, width, pair=None):
         return hif4_fake_quant_reference(x, powers=powers)
 
     return apply
+
+
+def cache_rows(apply, key, value, slots, count):
+    """Eager decoder only. [token, KV head, head dim], no PCP or sharing."""
+    if (key.ndim != 3 or value.shape != key.shape or slots.ndim != 1
+            or slots.dtype not in (torch.int32, torch.int64)
+            or key.device != value.device or slots.device != key.device
+            or not 0 <= count <= min(key.size(0), slots.numel())):
+        raise ValueError("invalid cache layout")
+    live = slots[:count] >= 0
+    if not live.any():
+        return key, value
+    result = []
+    for axis, x in (("k", key), ("v", value)):
+        rows = x[:count][live]
+        y = apply(axis, rows)
+        if y is rows:
+            result.append(x)
+        else:
+            out = x.clone()
+            out[:count][live] = y
+            result.append(out)
+    return tuple(result)
